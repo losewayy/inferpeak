@@ -20,7 +20,7 @@ endif()
 if(MSVC)
     set(INFERPEAK_CPU_ARCH_FLAGS /arch:AVX2)
 else()
-    set(INFERPEAK_CPU_ARCH_FLAGS -mavx2 -mfma)
+    set(INFERPEAK_CPU_ARCH_FLAGS -mavx2 -mfma -mf16c)
 endif()
 
 set(INFERPEAK_SOURCES
