@@ -1,0 +1,301 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace inferpeak {
+
+inline constexpr const char* kVersion = "0.2.0";
+
+enum class BackendKind {
+    Cuda,
+    Vulkan,
+    Cpu,
+};
+
+inline const char* to_string(BackendKind b) {
+    switch (b) {
+        case BackendKind::Cuda: return "cuda";
+        case BackendKind::Vulkan: return "vulkan";
+        case BackendKind::Cpu: return "cpu";
+    }
+    return "cpu";
+}
+
+enum class SuiteKind {
+    Transfer,
+    Cache,
+    Launch,
+    Gemm,
+    Gemv,
+    Context,
+    Llm,
+};
+
+inline const char* to_string(SuiteKind s) {
+    switch (s) {
+        case SuiteKind::Transfer: return "transfer";
+        case SuiteKind::Cache: return "cache";
+        case SuiteKind::Launch: return "launch";
+        case SuiteKind::Gemm: return "gemm";
+        case SuiteKind::Gemv: return "gemv";
+        case SuiteKind::Context: return "context";
+        case SuiteKind::Llm: return "llm";
+    }
+    return "transfer";
+}
+
+enum class BottleneckKind {
+    ComputeBound,
+    BandwidthBound,
+    LaunchBound,
+    Balanced,
+};
+
+inline const char* to_string(BottleneckKind b) {
+    switch (b) {
+        case BottleneckKind::ComputeBound: return "compute_bound";
+        case BottleneckKind::BandwidthBound: return "bandwidth_bound";
+        case BottleneckKind::LaunchBound: return "launch_bound";
+        case BottleneckKind::Balanced: return "balanced";
+    }
+    return "balanced";
+}
+
+inline const char* to_display(BottleneckKind b) {
+    switch (b) {
+        case BottleneckKind::ComputeBound: return "Compute-bound";
+        case BottleneckKind::BandwidthBound: return "Bandwidth-bound";
+        case BottleneckKind::LaunchBound: return "Launch-bound";
+        case BottleneckKind::Balanced: return "Balanced";
+    }
+    return "Balanced";
+}
+
+struct ClockTempSample {
+    double timestamp_ms = 0.0;
+    std::optional<double> sm_clock_mhz;
+    std::optional<double> mem_clock_mhz;
+    std::optional<double> temp_c;
+    std::optional<double> power_w;
+    std::optional<std::string> pstate;
+};
+
+struct BootstrapCI {
+    double level = 0.95;
+    double low = 0.0;
+    double high = 0.0;
+    int resamples = 1000;
+};
+
+struct GraphSplitStats {
+    double host_launch_overhead_us = 0.0;
+    double pure_kernel_us = 0.0;
+    double end_to_end_us = 0.0;
+    std::optional<double> speedup_factor;
+};
+
+struct TimingStats {
+    std::string unit = "us";
+    int samples_count = 0;
+    double median = 0.0;
+    double iqr = 0.0;
+    double p95 = 0.0;
+    double p99 = 0.0;
+    double mean = 0.0;
+    double min = 0.0;
+    double max = 0.0;
+    double std = 0.0;
+    BootstrapCI bootstrap_ci;
+    std::optional<GraphSplitStats> graph_split;
+    std::vector<ClockTempSample> clock_temp_samples;
+};
+
+struct BenchmarkMetrics {
+    std::optional<double> achieved_tflops;
+    std::optional<double> achieved_bandwidth_gbps;
+    std::optional<double> theoretical_ceiling_pct;
+    std::optional<double> arithmetic_intensity_flops_per_byte;
+    std::optional<BottleneckKind> bottleneck;
+    std::optional<double> decode_tok_per_s;
+    std::optional<double> speedup_vs_baseline;
+    std::optional<std::string> baseline_id;
+    std::map<std::string, double> extra_numbers;
+    std::map<std::string, std::string> extra_strings;
+};
+
+struct BenchmarkEntry {
+    std::string id;
+    std::string suite;
+    std::string name;
+    BackendKind backend = BackendKind::Cpu;
+    int device_index = 0;
+    std::string dtype;
+    std::map<std::string, int64_t> shape;
+    std::optional<TimingStats> timing;
+    BenchmarkMetrics metrics;
+    std::string status = "pass"; // pass | fail | skip
+    std::string notes;
+};
+
+struct HostInfo {
+    std::string os;
+    std::string arch;
+    std::string cpu_model;
+    int cpu_cores = 1;
+    double ram_mb = 0.0;
+    bool avx2 = false;
+    bool fma = false;
+    bool avx512 = false;
+};
+
+struct DeviceInfo {
+    int index = 0;
+    std::string name;
+    BackendKind backend = BackendKind::Cpu;
+    std::string vendor;
+    std::string driver_version;
+    std::string runtime_version;
+    std::string compute_capability;
+    uint64_t l2_cache_bytes = 0;
+    double vram_total_mb = 0.0;
+    int sm_count = 0;
+    int subgroup_size = 0;
+    bool cooperative_matrix = false;
+    double peak_tflops_fp16 = 0.0;
+    double peak_tflops_fp32 = 0.0;
+    double peak_bandwidth_gbps = 0.0;
+    // Extended diagnostics
+    bool fp16_storage = false;
+    bool int8_storage = false;
+    bool timestamp_supported = false;
+    bool rebar_host_visible_vram = false;
+    std::string coop_matrix_summary;
+    std::string notes;
+};
+
+struct NvmlTelemetrySummary {
+    bool available = false;
+    std::string gpu_name;
+    std::string driver_version;
+    std::optional<double> temp_c_start;
+    std::optional<double> temp_c_end;
+    std::optional<double> sm_clock_mhz_start;
+    std::optional<double> sm_clock_mhz_end;
+    std::optional<double> mem_clock_mhz_start;
+    std::optional<double> mem_clock_mhz_end;
+    std::optional<double> power_w_avg;
+    std::vector<std::string> throttle_reasons;
+};
+
+struct MethodologyInfo {
+    bool l2_flush_enabled = true;
+    uint64_t l2_flush_buffer_bytes = 0;
+    uint64_t device_l2_bytes = 0;
+    bool interleaved_ab_enabled = true;
+    std::string interleaved_pattern = "ABAB";
+    int warmup_iters = 5;
+    int measured_iters = 25;
+    std::string timer_backend = "hybrid";
+};
+
+struct RooflineDiagnostic {
+    BackendKind backend = BackendKind::Cpu;
+    int device_index = 0;
+    std::string device_name;
+    double measured_peak_bw_gbps = 0.0;
+    double measured_peak_tflops_fp16 = 0.0;
+    double measured_peak_tflops_fp32 = 0.0;
+    double ridge_point_fp16 = 0.0; // FLOP/byte
+    double ridge_point_fp32 = 0.0;
+    double dma_startup_latency_us = 0.0;
+    double dma_asymp_bw_gbps = 0.0;
+    double launch_floor_us = 0.0;
+    double graph_replay_us = 0.0;
+};
+
+struct RunReport {
+    std::string generated_at;
+    std::string command_line;
+    HostInfo host;
+    std::vector<DeviceInfo> devices;
+    NvmlTelemetrySummary nvml;
+    MethodologyInfo methodology;
+    std::vector<RooflineDiagnostic> rooflines;
+    std::vector<BenchmarkEntry> benchmarks;
+};
+
+struct DeviceProfile {
+    std::string generated_at;
+    std::string device_name;
+    BackendKind backend = BackendKind::Cpu;
+    std::string compute_capability;
+    int sm_count = 0;
+    double vram_total_mb = 0.0; // MiB, like DeviceInfo
+    double measured_hbm_bw_gbps = 0.0;
+    double measured_l2_bw_gbps = 0.0;
+    uint64_t empirical_l1_kb = 0;
+    uint64_t empirical_l2_bytes = 0;
+    uint64_t reported_l2_bytes = 0;
+    double measured_fp16_tc_tflops = 0.0;
+    double measured_int8_tc_tflops = 0.0;
+    double measured_fp32_tflops = 0.0; // CPU prefill fallback
+    double measured_dp4a_gemv_gbps = 0.0;
+    double launch_floor_us = 0.0;
+    double graph_replay_us = 0.0;
+    bool recommend_cuda_graph = false;
+    int mmq_crossover_m = 0;
+    int preferred_gemv_warps = 0;
+    int preferred_gemv_rows_per_warp = 0;
+};
+
+struct RunOptions {
+    bool run_cuda = true;
+    bool run_vulkan = true;
+    bool run_cpu = true;
+    int vulkan_device_filter = -1; // -1 = all Vulkan devices
+    bool suite_transfer = true;
+    bool suite_cache = true;
+    bool suite_launch = true;
+    bool suite_gemm = true;
+    bool suite_context = true;
+    bool suite_llm = true;
+    bool quick = false;
+    bool list_devices = false;
+    int warmup_iters = 5;
+    int measured_iters = 25;
+    std::string out_json;
+    std::string out_md;
+    std::string out_html;
+    std::string out_profile;
+    std::string compare_base_json;
+    std::string diff_base_json;
+    std::string diff_target_json;
+    std::string command_line;
+};
+
+// NVML dynamic loader
+class NvmlSession {
+public:
+    NvmlSession();
+    ~NvmlSession();
+    NvmlSession(const NvmlSession&) = delete;
+    NvmlSession& operator=(const NvmlSession&) = delete;
+
+    bool is_available() const { return available_; }
+    ClockTempSample sample(double timestamp_ms) const;
+    std::string gpu_name() const { return gpu_name_; }
+    std::string driver_version() const { return driver_version_; }
+
+private:
+    bool available_ = false;
+    void* lib_ = nullptr;
+    void* dev_ = nullptr;
+    std::string gpu_name_;
+    std::string driver_version_;
+};
+
+} // namespace inferpeak

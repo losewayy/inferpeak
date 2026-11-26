@@ -1,0 +1,56 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Packed FP16 pairs in uint32_t so fallback works universally without 16bit storage extensions.
+layout(std430, binding = 0) readonly buffer MatA { uint A_packed[]; };
+layout(std430, binding = 1) readonly buffer MatB { uint B_packed[]; };
+layout(std430, binding = 2) writeonly buffer MatC { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+shared float As[16][32];
+shared float Bs[32][16];
+
+void main() {
+    uint row = gl_GlobalInvocationID.y;
+    uint col = gl_GlobalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint lx = gl_LocalInvocationID.x;
+
+    float acc = 0.0;
+    uint k_half_words = pc.K >> 1u;
+    for (uint t = 0u; t < pc.K; t += 32u) {
+        uint ak_word = (t >> 1u) + lx;
+        if (row < pc.M && ak_word < k_half_words) {
+            vec2 p = unpackHalf2x16(A_packed[row * k_half_words + ak_word]);
+            As[ly][lx * 2u] = p.x;
+            As[ly][lx * 2u + 1u] = p.y;
+        } else {
+            As[ly][lx * 2u] = 0.0;
+            As[ly][lx * 2u + 1u] = 0.0;
+        }
+
+        uint bk0 = t + ly * 2u;
+        if (col < pc.N && bk0 + 1u < pc.K) {
+            // B stored transposed as [N, K/2] packed for coalesced half2 loads
+            vec2 pb = unpackHalf2x16(B_packed[col * k_half_words + (bk0 >> 1u)]);
+            Bs[ly * 2u][lx] = pb.x;
+            Bs[ly * 2u + 1u][lx] = pb.y;
+        } else {
+            Bs[ly * 2u][lx] = 0.0;
+            Bs[ly * 2u + 1u][lx] = 0.0;
+        }
+        barrier();
+        for (uint k = 0u; k < 32u; ++k) {
+            acc = fma(As[ly][k], Bs[k][lx], acc);
+        }
+        barrier();
+    }
+    if (row < pc.M && col < pc.N) {
+        C[row * pc.N + col] = acc;
+    }
+}

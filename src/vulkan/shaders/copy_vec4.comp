@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcBuf {
+    uvec4 src[];
+};
+layout(std430, binding = 1) writeonly buffer DstBuf {
+    uvec4 dst[];
+};
+
+layout(push_constant) uniform Push {
+    uint count_vec4;
+    uint pattern;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gid; i < pc.count_vec4; i += stride) {
+        uvec4 v = src[i];
+        dst[i] = v ^ uvec4(pc.pattern);
+    }
+}

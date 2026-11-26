@@ -1,0 +1,45 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer StateBuf { float S[]; };
+layout(std430, binding = 1) readonly buffer QKVBuf { float QKV[]; }; // packed q[H,D], k[H,D], v[H,D]
+layout(std430, binding = 2) writeonly buffer OutBuf { float Out[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint head_dim; // 128
+    float decay;
+    float beta;
+} pc;
+
+shared float smem_k[128];
+shared float smem_q[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint j = gl_LocalInvocationID.x;
+    if (h >= pc.n_heads || j >= pc.head_dim) return;
+
+    uint hd = pc.head_dim;
+    uint base_q = h * hd;
+    uint base_k = pc.n_heads * hd + h * hd;
+    uint base_v = 2u * pc.n_heads * hd + h * hd;
+    smem_q[j] = QKV[base_q + j];
+    smem_k[j] = QKV[base_k + j];
+    float vj = QKV[base_v + j];
+    barrier();
+
+    uint s_base = h * hd * hd;
+    float sk = 0.0;
+    for (uint i = 0u; i < hd; ++i) {
+        sk += S[s_base + i * hd + j] * smem_k[i];
+    }
+    float delta = pc.beta * (vj - pc.decay * sk);
+    float oq = 0.0;
+    for (uint i = 0u; i < hd; ++i) {
+        float s_new = pc.decay * S[s_base + i * hd + j] + smem_k[i] * delta;
+        S[s_base + i * hd + j] = s_new;
+        oq += s_new * smem_q[i];
+    }
+    Out[h * hd + j] = oq;
+}

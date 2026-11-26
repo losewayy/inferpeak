@@ -1,0 +1,92 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// Universal packed GEMV supporting FP16 (fmt=0), Q8_0 (fmt=1), Q4_0 (fmt=2)
+layout(std430, binding = 0) readonly buffer Weights { uint W_u32[]; };
+layout(std430, binding = 1) readonly buffer Scales  { uint S_u32[]; };
+layout(std430, binding = 2) readonly buffer InputX  { float X[]; };
+layout(std430, binding = 3) writeonly buffer OutputY { float Y[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint fmt; // 0 = FP16, 1 = Q8_0, 2 = Q4_0
+} pc;
+
+float read_scale(uint block_idx) {
+    uint w = S_u32[block_idx >> 1u];
+    vec2 pair = unpackHalf2x16(w);
+    return ((block_idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    uint sg_in_wg = gl_SubgroupID;
+    uint sgs_per_wg = gl_NumSubgroups;
+    uint row = gl_WorkGroupID.x * sgs_per_wg + sg_in_wg;
+    if (row >= pc.N) return;
+
+    float acc[8];
+    for (uint m = 0u; m < 8u; ++m) acc[m] = 0.0;
+
+    if (pc.fmt == 0u) {
+        // FP16: 2 weights per uint32
+        uint words_per_row = pc.K >> 1u;
+        uint row_off = row * words_per_row;
+        for (uint wi = lane; wi < words_per_row; wi += sg_size) {
+            vec2 w = unpackHalf2x16(W_u32[row_off + wi]);
+            uint k0 = wi << 1u;
+            for (uint m = 0u; m < pc.M; ++m) {
+                uint xoff = m * pc.K + k0;
+                acc[m] += w.x * X[xoff] + w.y * X[xoff + 1u];
+            }
+        }
+    } else if (pc.fmt == 1u) {
+        // Q8_0: 4 int8 weights per uint32, 32 weights per scale
+        uint words_per_row = pc.K >> 2u;
+        uint blocks_per_row = pc.K >> 5u;
+        uint row_off = row * words_per_row;
+        uint s_off = row * blocks_per_row;
+        for (uint wi = lane; wi < words_per_row; wi += sg_size) {
+            uint packed = W_u32[row_off + wi];
+            uint k0 = wi << 2u;
+            float d = read_scale(s_off + (k0 >> 5u));
+            vec4 w = unpackSnorm4x8(packed) * 127.0 * d;
+            for (uint m = 0u; m < pc.M; ++m) {
+                uint xoff = m * pc.K + k0;
+                acc[m] += w.x * X[xoff] + w.y * X[xoff + 1u] + w.z * X[xoff + 2u] + w.w * X[xoff + 3u];
+            }
+        }
+    } else {
+        // Q4_0: 8 4-bit weights per uint32, 32 weights per scale
+        uint words_per_row = pc.K >> 3u;
+        uint blocks_per_row = pc.K >> 5u;
+        uint row_off = row * words_per_row;
+        uint s_off = row * blocks_per_row;
+        for (uint wi = lane; wi < words_per_row; wi += sg_size) {
+            uint packed = W_u32[row_off + wi];
+            uint k0 = wi << 3u;
+            float d = read_scale(s_off + (k0 >> 5u));
+            for (uint m = 0u; m < pc.M; ++m) {
+                uint xoff = m * pc.K + k0;
+                float s = 0.0;
+                for (uint j = 0u; j < 8u; ++j) {
+                    int q = int((packed >> (j * 4u)) & 0xFu) - 8;
+                    s += float(q) * X[xoff + j];
+                }
+                acc[m] += d * s;
+            }
+        }
+    }
+
+    for (uint m = 0u; m < pc.M; ++m) {
+        float red = subgroupAdd(acc[m]);
+        if (lane == 0u) {
+            Y[m * pc.N + row] = red;
+        }
+    }
+}

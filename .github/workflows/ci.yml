@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  cpu-build-and-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake (CPU mode)
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DINFERPEAK_ENABLE_CUDA=OFF
+          -DINFERPEAK_ENABLE_VULKAN=OFF
+
+      - name: Build
+        run: cmake --build build -j 4
+
+      - name: Run Unit Tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke Test CPU CLI + HTML + Diff
+        shell: bash
+        run: |
+          ./build/inferpeak --list-devices
+          ./build/inferpeak --backend cpu --quick --json build/base.json --md build/base.md --html build/base.html
+          ./build/inferpeak --backend cpu --quick --compare build/base.json --json build/curr.json --html build/curr.html
+          ./build/inferpeak --diff build/base.json build/curr.json --md build/diff.md

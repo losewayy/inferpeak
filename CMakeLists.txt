@@ -1,0 +1,137 @@
+cmake_minimum_required(VERSION 3.24)
+project(inferpeak VERSION 0.2.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(INFERPEAK_ENABLE_CUDA "Enable CUDA backend if toolkit is found" ON)
+option(INFERPEAK_ENABLE_VULKAN "Enable Vulkan backend if SDK is found" ON)
+option(INFERPEAK_BUILD_TESTS "Build unit tests" ON)
+
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W4> $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+else()
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra>)
+endif()
+
+# Detect AVX2/FMA flags for CPU backend
+if(MSVC)
+    set(INFERPEAK_CPU_ARCH_FLAGS /arch:AVX2)
+else()
+    set(INFERPEAK_CPU_ARCH_FLAGS -mavx2 -mfma)
+endif()
+
+set(INFERPEAK_SOURCES
+    src/main.cpp
+    src/stats.cpp
+    src/report.cpp
+    src/gguf_meta.cpp
+    src/estimate.cpp
+    src/html_report.cpp
+    src/diff.cpp
+    src/nvml_loader.cpp
+    src/cpu/cpu_backend.cpp
+)
+
+set(INFERPEAK_LIBS "")
+set(INFERPEAK_DEFS "")
+
+# Optional CUDA Backend
+if(INFERPEAK_ENABLE_CUDA)
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+            set(CMAKE_CUDA_ARCHITECTURES "89;120")
+        endif()
+        enable_language(CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        set(CMAKE_CUDA_STANDARD 20)
+        set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+        list(APPEND INFERPEAK_SOURCES src/cuda/cuda_backend.cu)
+        list(APPEND INFERPEAK_LIBS CUDA::cudart)
+        if(NOT WIN32)
+            list(APPEND INFERPEAK_LIBS CUDA::cublasLt)
+        endif()
+        list(APPEND INFERPEAK_DEFS INFERPEAK_HAS_CUDA=1)
+        message(STATUS "inferpeak: CUDA backend enabled (archs=${CMAKE_CUDA_ARCHITECTURES})")
+    else()
+        message(STATUS "inferpeak: CUDA compiler not found, building without CUDA")
+    endif()
+endif()
+
+# Optional Vulkan Backend
+if(INFERPEAK_ENABLE_VULKAN)
+    find_package(Vulkan QUIET)
+    if(Vulkan_FOUND)
+        find_program(GLSLC_EXECUTABLE glslc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+        if(GLSLC_EXECUTABLE)
+            include(cmake/EmbedSpirv.cmake)
+            set(VULKAN_SHADERS
+                src/vulkan/shaders/noop.comp
+                src/vulkan/shaders/copy_vec4.comp
+                src/vulkan/shaders/cache_ladder.comp
+                src/vulkan/shaders/gemm_fp32.comp
+                src/vulkan/shaders/gemm_fp16_fallback.comp
+                src/vulkan/shaders/gemm_coop_fp16.comp
+                src/vulkan/shaders/gemv_q.comp
+                src/vulkan/shaders/gqa_decode.comp
+                src/vulkan/shaders/gated_deltanet.comp
+            )
+            set(EMBEDDED_SPV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_shaders.hpp")
+            inferpeak_embed_spirv("${EMBEDDED_SPV_HEADER}" ${VULKAN_SHADERS})
+            add_custom_target(inferpeak_shaders DEPENDS "${EMBEDDED_SPV_HEADER}")
+
+            list(APPEND INFERPEAK_SOURCES src/vulkan/vulkan_backend.cpp)
+            list(APPEND INFERPEAK_LIBS Vulkan::Vulkan)
+            list(APPEND INFERPEAK_DEFS INFERPEAK_HAS_VULKAN=1)
+            message(STATUS "inferpeak: Vulkan backend enabled (glslc=${GLSLC_EXECUTABLE})")
+        else()
+            message(WARNING "inferpeak: glslc not found, building without Vulkan")
+        endif()
+    else()
+        message(STATUS "inferpeak: Vulkan SDK not found, building without Vulkan")
+    endif()
+endif()
+
+add_executable(inferpeak ${INFERPEAK_SOURCES})
+target_include_directories(inferpeak PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
+target_compile_definitions(inferpeak PRIVATE ${INFERPEAK_DEFS})
+target_link_libraries(inferpeak PRIVATE ${INFERPEAK_LIBS})
+
+if(TARGET inferpeak_shaders)
+    add_dependencies(inferpeak inferpeak_shaders)
+endif()
+
+set_source_files_properties(src/cpu/cpu_backend.cpp PROPERTIES
+    COMPILE_OPTIONS "${INFERPEAK_CPU_ARCH_FLAGS}"
+)
+
+if(INFERPEAK_BUILD_TESTS)
+    enable_testing()
+    add_executable(inferpeak_tests
+        tests/test_inferpeak.cpp
+        src/stats.cpp
+        src/report.cpp
+        src/gguf_meta.cpp
+        src/estimate.cpp
+        src/html_report.cpp
+        src/diff.cpp
+        src/nvml_loader.cpp
+        src/cpu/cpu_backend.cpp
+    )
+    target_include_directories(inferpeak_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    set_source_files_properties(src/cpu/cpu_backend.cpp PROPERTIES
+        COMPILE_OPTIONS "${INFERPEAK_CPU_ARCH_FLAGS}"
+    )
+    add_test(NAME inferpeak_unit_tests COMMAND inferpeak_tests)
+endif()

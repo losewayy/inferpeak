@@ -1,0 +1,112 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { float Q[]; };
+layout(std430, binding = 1) readonly buffer KBuf { uint K_u32[]; };
+layout(std430, binding = 2) readonly buffer VBuf { uint V_u32[]; };
+layout(std430, binding = 3) writeonly buffer OBuf { float Out[]; };
+
+layout(push_constant) uniform Push {
+    uint seq_len;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim; // 128
+} pc;
+
+shared float smem_m[8];
+shared float smem_l[8];
+shared float smem_o[8][128];
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (qh >= pc.n_q_heads) return;
+
+    uint kvh = qh / (pc.n_q_heads / pc.n_kv_heads);
+    uint half_d = pc.head_dim >> 1u;
+    uint kv_base = kvh * pc.seq_len * half_d;
+
+    uint sg_id = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint n_sg = gl_NumSubgroups;
+    uint sg_size = gl_SubgroupSize;
+
+    // Works for both subgroupSize=32 (2 half2/lane) and subgroupSize=64 (1 half2/lane)
+    uint elems_per_lane = (sg_size == 32u) ? 2u : 1u;
+    vec2 q0 = vec2(0.0);
+    vec2 q1 = vec2(0.0);
+    if (lane < half_d) {
+        uint d0 = lane * 2u;
+        q0 = vec2(Q[qh * pc.head_dim + d0], Q[qh * pc.head_dim + d0 + 1u]);
+    }
+    if (elems_per_lane == 2u && (lane + 32u) < half_d) {
+        uint d1 = (lane + 32u) * 2u;
+        q1 = vec2(Q[qh * pc.head_dim + d1], Q[qh * pc.head_dim + d1 + 1u]);
+    }
+
+    float m_max = -1e30;
+    float l_sum = 0.0;
+    vec2 acc0 = vec2(0.0);
+    vec2 acc1 = vec2(0.0);
+
+    for (uint s = sg_id; s < pc.seq_len; s += n_sg) {
+        uint off = kv_base + s * half_d;
+        float dot_val = 0.0;
+        vec2 k0 = vec2(0.0);
+        vec2 k1 = vec2(0.0);
+        if (lane < half_d) {
+            k0 = unpackHalf2x16(K_u32[off + lane]);
+            dot_val += k0.x * q0.x + k0.y * q0.y;
+        }
+        if (elems_per_lane == 2u && (lane + 32u) < half_d) {
+            k1 = unpackHalf2x16(K_u32[off + lane + 32u]);
+            dot_val += k1.x * q1.x + k1.y * q1.y;
+        }
+        float score = subgroupAdd(dot_val) * 0.0883883476;
+        float new_m = max(m_max, score);
+        float alpha = exp(m_max - new_m);
+        float p = exp(score - new_m);
+        l_sum = l_sum * alpha + p;
+        if (lane < half_d) {
+            vec2 v0 = unpackHalf2x16(V_u32[off + lane]);
+            acc0 = acc0 * alpha + p * v0;
+        }
+        if (elems_per_lane == 2u && (lane + 32u) < half_d) {
+            vec2 v1 = unpackHalf2x16(V_u32[off + lane + 32u]);
+            acc1 = acc1 * alpha + p * v1;
+        }
+        m_max = new_m;
+    }
+
+    if (lane == 0u && sg_id < 8u) {
+        smem_m[sg_id] = m_max;
+        smem_l[sg_id] = l_sum;
+    }
+    if (sg_id < 8u) {
+        if (lane < half_d) {
+            smem_o[sg_id][lane * 2u] = acc0.x;
+            smem_o[sg_id][lane * 2u + 1u] = acc0.y;
+        }
+        if (elems_per_lane == 2u && (lane + 32u) < half_d) {
+            smem_o[sg_id][(lane + 32u) * 2u] = acc1.x;
+            smem_o[sg_id][(lane + 32u) * 2u + 1u] = acc1.y;
+        }
+    }
+    barrier();
+
+    if (tid < pc.head_dim) {
+        uint cnt = min(n_sg, 8u);
+        float g_m = -1e30;
+        for (uint w = 0u; w < cnt; ++w) g_m = max(g_m, smem_m[w]);
+        float g_l = 0.0;
+        float g_o = 0.0;
+        for (uint w = 0u; w < cnt; ++w) {
+            float sc = exp(smem_m[w] - g_m);
+            g_l += smem_l[w] * sc;
+            g_o += smem_o[w][tid] * sc;
+        }
+        Out[qh * pc.head_dim + tid] = g_o / max(g_l, 1e-6);
+    }
+}
