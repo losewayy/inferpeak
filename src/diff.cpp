@@ -497,7 +497,10 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
         !read("launch_floor_us", p.launch_floor_us) || !read("graph_replay_us", p.graph_replay_us) ||
         !read("recommend_cuda_graph", p.recommend_cuda_graph) || !read("mmq_crossover_m", p.mmq_crossover_m) ||
         !read("preferred_gemv_warps", p.preferred_gemv_warps) ||
-        !read("preferred_gemv_rows_per_warp", p.preferred_gemv_rows_per_warp)) return false;
+        !read("preferred_gemv_rows_per_warp", p.preferred_gemv_rows_per_warp) ||
+        !read("host_ram_mb", p.host_ram_mb, false) || !read("cpu_ddr_bw_gbps", p.cpu_ddr_bw_gbps, false) ||
+        !read("cpu_q4_gemv_gbps", p.cpu_q4_gemv_gbps, false) || !read("pcie_h2d_gbps", p.pcie_h2d_gbps, false) ||
+        !read("pcie_d2h_gbps", p.pcie_d2h_gbps, false) || !read("pcie_latency_us", p.pcie_latency_us, false)) return false;
     out = std::move(p);
     return true;
 }

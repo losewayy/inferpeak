@@ -10,6 +10,10 @@ namespace inferpeak {
 
 struct DeviceProfile;
 
+enum class KvType { F16, Q8_0 };
+
+inline const char* to_string(KvType type) { return type == KvType::Q8_0 ? "q8_0" : "f16"; }
+
 struct GgufTensor {
     std::string name;
     std::vector<uint64_t> dimensions;
@@ -27,16 +31,24 @@ struct GgufMeta {
 
 struct ModelEstimate {
     uint64_t context = 0;
+    KvType kv_type = KvType::F16;
+    uint64_t active_weight_bytes = 0;
+    double active_linear_flops_per_token = 0.0;
     uint64_t kv_cache_bytes = 0;
     uint64_t ssm_cache_bytes = 0;
     uint64_t total_bytes = 0;
     bool fits_vram = false;
+    std::string placement = "oom";
     double decode_tok_per_s = 0.0;
+    std::optional<std::string> recommended_cold_expert_path;
+    std::optional<double> hybrid_decode_tok_per_s;
     std::optional<double> prefill_pp128_tok_per_s;
     std::optional<double> prefill_pp512_tok_per_s;
+    std::optional<double> prefill_context_tok_per_s;
 };
 
 GgufMeta load_gguf_meta(const std::string& path);
-ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const DeviceProfile& profile);
+ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const DeviceProfile& profile,
+                             KvType kv_type = KvType::F16);
 
 } // namespace inferpeak

@@ -152,6 +152,8 @@ bool model_parameter(std::string_view key) {
     if (dot == std::string_view::npos) return false;
     const auto suffix = key.substr(dot + 1);
     return suffix == "block_count" || suffix == "embedding_length" ||
+           suffix == "expert_count" || suffix == "expert_used_count" ||
+           suffix == "expert_feed_forward_length" || suffix == "expert_shared_feed_forward_length" ||
            suffix == "full_attention_interval" || suffix == "attention.head_count" ||
            suffix == "attention.head_count_kv" || suffix == "attention.key_length" ||
            suffix == "attention.value_length" || suffix == "attention.recurrent_layers" ||

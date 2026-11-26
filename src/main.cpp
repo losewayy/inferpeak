@@ -22,9 +22,10 @@ void print_help() {
     std::cout << "inferpeak v" << inferpeak::kVersion
               << " - Cross-backend CUDA + Vulkan + CPU LLM/DiT Roofline Diagnostic CLI\n\n"
               << "Usage: inferpeak [options]\n"
-              << "       inferpeak estimate --gguf <path> [--ctx 4096] [--profile <json>] [--json <out>]\n\n"
+              << "       inferpeak estimate --gguf <path> [--context 4096] [--kv-type f16|q8_0] [--profile <json>] [--json <out>]\n\n"
               << "Options:\n"
               << "  --backend <all|cuda|vulkan|cpu>   Select backend(s) (default: all)\n"
+              << "  --cuda-only                       Select only the CUDA backend\n"
               << "  --vulkan-device <all|index>       Select Vulkan physical device index (default: all)\n"
               << "  --suite <all|transfer|cache|launch|gemm|context|llm>\n"
               << "                                    Select diagnostic suite (default: all)\n"
@@ -33,6 +34,7 @@ void print_help() {
               << "  --warmup <N>                      Warmup iterations (default: 5)\n"
               << "  --json <path>                     Export bench_report.v1.json\n"
               << "  --export-profile <path>           Export device_profile.v1 for the first benchmarked device\n"
+              << "  --profile <path>                  Probe a CUDA or CPU profile without running the benchmark suites\n"
               << "  --md <path>                       Export Markdown report\n"
               << "  --html <path>                     Export self-contained interactive HTML report\n"
               << "  --compare <base.json>             Run and compare against baseline JSON\n"
@@ -68,6 +70,9 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
             opts.quick = true;
             opts.warmup_iters = 3;
             opts.measured_iters = 11;
+        } else if (arg == "--cuda-only") {
+            opts.run_cuda = true;
+            opts.run_vulkan = opts.run_cpu = false;
         } else if (arg == "--backend") {
             const char* v = need_val("--backend");
             if (!v) return false;
@@ -115,6 +120,10 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
             const char* v = need_val("--export-profile");
             if (!v) return false;
             opts.out_profile = v;
+        } else if (arg == "--profile") {
+            const char* v = need_val("--profile");
+            if (!v) return false;
+            opts.out_probe_profile = v;
         } else if (arg == "--md") {
             const char* v = need_val("--md");
             if (!v) return false;
@@ -152,6 +161,7 @@ int run_estimate(int argc, char** argv) {
     using namespace inferpeak;
     std::string model_path, profile_path, json_path;
     uint64_t context = 4096;
+    KvType kv_type = KvType::F16;
     try {
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -164,11 +174,15 @@ int run_estimate(int argc, char** argv) {
             if (arg == "--gguf") model_path = value;
             else if (arg == "--profile") profile_path = value;
             else if (arg == "--json") json_path = value;
-            else if (arg == "--ctx") {
+            else if (arg == "--kv-type") {
+                if (value == "q8_0") kv_type = KvType::Q8_0;
+                else if (value == "f16") kv_type = KvType::F16;
+                else throw std::runtime_error("--kv-type requires f16 or q8_0");
+            } else if (arg == "--ctx" || arg == "--context") {
                 const auto end = value.data() + value.size();
                 const auto parsed = std::from_chars(value.data(), end, context);
                 if (parsed.ec != std::errc{} || parsed.ptr != end || !context) {
-                    throw std::runtime_error("--ctx requires a positive integer");
+                    throw std::runtime_error(arg + " requires a positive integer");
                 }
             } else {
                 throw std::runtime_error("Unknown estimate argument " + arg);
@@ -188,13 +202,14 @@ int run_estimate(int argc, char** argv) {
             std::string err;
             if (!load_device_profile_file(profile_path, profile, err)) throw std::runtime_error(err);
         } else {
+            const auto host = probe_host_info();
 #ifdef INFERPEAK_HAS_CUDA
             const auto devices = discover_cuda_devices();
-            if (!devices.empty()) profile = probe_cuda_profile(devices.front());
+            if (!devices.empty()) profile = probe_cuda_profile(devices.front(), host);
 #endif
-            if (profile.measured_hbm_bw_gbps <= 0.0) profile = probe_cpu_profile(probe_host_info());
+            if (profile.measured_hbm_bw_gbps <= 0.0) profile = probe_cpu_profile(host);
         }
-        const auto estimate = estimate_model(model, context, profile);
+        const auto estimate = estimate_model(model, context, profile, kv_type);
         print_model_estimate(model, profile, estimate, std::cout);
         if (!json_path.empty() && !write_text_file(json_path, render_model_estimate_json(model, profile, estimate))) {
             throw std::runtime_error("Failed to write estimate JSON to " + json_path);
@@ -206,6 +221,29 @@ int run_estimate(int argc, char** argv) {
     return 0;
 }
 
+int run_profile_probe(const inferpeak::RunOptions& opts) {
+    using namespace inferpeak;
+    const auto host = probe_host_info();
+    DeviceProfile profile;
+#ifdef INFERPEAK_HAS_CUDA
+    if (opts.run_cuda) {
+        const auto devices = discover_cuda_devices();
+        if (!devices.empty()) profile = probe_cuda_profile(devices.front(), host);
+    }
+#endif
+    if (profile.measured_hbm_bw_gbps <= 0.0 && opts.run_cpu) profile = probe_cpu_profile(host);
+    if (profile.measured_hbm_bw_gbps <= 0.0) {
+        std::cerr << "No CUDA or CPU device available for profile probe\n";
+        return 2;
+    }
+    if (!write_text_file(opts.out_probe_profile, render_device_profile_v1_json(profile))) {
+        std::cerr << "Failed to write device profile to " << opts.out_probe_profile << '\n';
+        return 2;
+    }
+    std::cout << "Wrote device profile for " << profile.device_name << " to " << opts.out_probe_profile << '\n';
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -214,6 +252,7 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, opts)) {
         return (argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) ? 0 : 1;
     }
+    if (!opts.out_probe_profile.empty()) return run_profile_probe(opts);
 
     // Offline JSON diff mode (--diff <base.json> <target.json>)
     if (!opts.diff_base_json.empty()) {
@@ -386,7 +425,11 @@ int main(int argc, char** argv) {
             std::cerr << "No benchmarked device available for profile export\n";
             return 2;
         }
-        const auto profile = inferpeak::make_device_profile(report, *device);
+        auto profile = inferpeak::make_device_profile(report, *device);
+        inferpeak::probe_cpu_ceilings(report.host, profile);
+#ifdef INFERPEAK_HAS_CUDA
+        if (device->backend == inferpeak::BackendKind::Cuda) inferpeak::probe_pcie_ceilings(*device, profile);
+#endif
         if (!write_text_file(opts.out_profile, inferpeak::render_device_profile_v1_json(profile))) {
             std::cerr << "Failed to write device profile to " << opts.out_profile << "\n";
             return 2;

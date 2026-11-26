@@ -16,6 +16,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <intrin.h>
+#else
+#include <unistd.h>
 #endif
 
 #if defined(__AVX2__) || (defined(_MSC_VER) && defined(__AVX2__))
@@ -150,6 +152,57 @@ static inline uint16_t fp32_to_fp16(float v) {
 #endif
 }
 
+void parallel_memcpy(ThreadPool& pool, uint8_t* dst, const uint8_t* src, size_t bytes) {
+    pool.parallel_for([&](unsigned int tid, unsigned int nt) {
+        const size_t chunk = (bytes / nt) & ~size_t{63};
+        const size_t offset = tid * chunk;
+        const size_t length = (tid + 1 == nt) ? bytes - offset : chunk;
+        if (length) std::memcpy(dst + offset, src + offset, length);
+    });
+}
+
+struct Q4Block {
+    uint16_t scale;
+    uint8_t quants[16];
+};
+static_assert(sizeof(Q4Block) == 18);
+
+float q4_dot(const Q4Block* weights, const int8_t* input, size_t blocks) {
+#ifdef INFERPEAK_CPU_AVX2
+    const auto mask = _mm_set1_epi8(15);
+    const auto offset = _mm_set1_epi8(8);
+    const auto ones = _mm256_set1_epi16(1);
+    auto sum = _mm256_setzero_ps();
+    for (size_t b = 0; b < blocks; ++b) {
+        const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weights[b].quants));
+        const auto lo = _mm_sub_epi8(_mm_and_si128(packed, mask), offset);
+        const auto hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), mask), offset);
+        const auto q = _mm256_set_m128i(hi, lo);
+        const auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input + b * 32));
+        const auto pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(x, q));
+        const auto dot = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
+        sum = _mm256_fmadd_ps(dot, _mm256_set1_ps(fp16_to_fp32(weights[b].scale)), sum);
+    }
+    float lanes[8];
+    _mm256_storeu_ps(lanes, sum);
+    float result = 0.0f;
+    for (const auto lane : lanes) result += lane;
+    return result;
+#else
+    float result = 0.0f;
+    for (size_t b = 0; b < blocks; ++b) {
+        int dot = 0;
+        const auto* x = input + b * 32;
+        for (size_t i = 0; i < 16; ++i) {
+            const int q = weights[b].quants[i];
+            dot += ((q & 15) - 8) * x[i] + ((q >> 4) - 8) * x[i + 16];
+        }
+        result += fp16_to_fp32(weights[b].scale) * dot;
+    }
+    return result;
+#endif
+}
+
 std::string format_bytes_label(uint64_t b) {
     if (b >= 1024ULL * 1024ULL) return std::to_string(b / (1024ULL * 1024ULL)) + "MB";
     return std::to_string(b / 1024ULL) + "KB";
@@ -215,6 +268,9 @@ HostInfo probe_host_info() {
     }
 #else
     h.cpu_model = "x86_64 CPU";
+    const auto pages = sysconf(_SC_PHYS_PAGES);
+    const auto page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) h.ram_mb = static_cast<double>(pages) * page_size / (1024.0 * 1024.0);
 #endif
     return h;
 }
@@ -269,7 +325,7 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
 
     // (a) Transfer ladder (4KB -> 512MB, multi-threaded memcpy)
     if (opts.suite_transfer) {
-        const auto sizes = calibration ? std::vector<uint64_t>{128ULL * 1024 * 1024} : std::vector<uint64_t>{
+        const std::vector<uint64_t> sizes = {
             4ULL * 1024, 16ULL * 1024, 64ULL * 1024, 256ULL * 1024,
             1024ULL * 1024, 4ULL * 1024 * 1024, 16ULL * 1024 * 1024,
             64ULL * 1024 * 1024, 256ULL * 1024 * 1024,
@@ -292,12 +348,7 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
                     if (sz < 256ULL * 1024) {
                         std::memcpy(dst.data(), src.data(), sz);
                     } else {
-                        pool.parallel_for([&](unsigned int tid, unsigned int nt) {
-                            size_t chunk = (sz / nt) & ~63ULL;
-                            size_t off = static_cast<size_t>(tid) * chunk;
-                            size_t len = (tid + 1 == nt) ? (sz - off) : chunk;
-                            if (len > 0) std::memcpy(dst.data() + off, src.data() + off, len);
-                        });
+                        parallel_memcpy(pool, dst.data(), src.data(), sz);
                     }
                 }
                 auto t1 = Clock::now();
@@ -887,16 +938,61 @@ void run_cpu_benchmarks(const RunOptions& opts, const HostInfo& host, RunReport&
     run_cpu_benchmarks_impl(opts, host, report, false);
 }
 
+void probe_cpu_ceilings(const HostInfo& host, DeviceProfile& profile) {
+    profile.host_ram_mb = host.ram_mb;
+    ThreadPool pool(static_cast<unsigned int>(std::clamp(host.cpu_cores, 1, 32)));
+    auto measure = [](auto&& run) {
+        run();
+        std::vector<double> samples;
+        for (int i = 0; i < 3; ++i) {
+            const auto start = Clock::now();
+            run();
+            samples.push_back(std::chrono::duration<double>(Clock::now() - start).count());
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[1];
+    };
+    {
+        constexpr size_t bytes = 256ULL * 1024 * 1024;
+        const std::vector<uint8_t> src(bytes, 0x5a);
+        std::vector<uint8_t> dst(bytes);
+        const double seconds = measure([&]() { parallel_memcpy(pool, dst.data(), src.data(), bytes); });
+        if (seconds > 0.0) profile.cpu_ddr_bw_gbps = 2.0 * bytes / (seconds * 1e9);
+    }
+
+    // Keep the weight set larger than LLC and the input vector small enough to stay hot.
+    constexpr size_t rows = 65536, columns = 4096, blocks_per_row = columns / 32;
+    Q4Block block{fp32_to_fp16(0.02f), {}};
+    std::fill_n(block.quants, 16, 0x35);
+    const std::vector<Q4Block> weights(rows * blocks_per_row, block);
+    std::vector<int8_t> input(columns);
+    for (size_t i = 0; i < columns; ++i) input[i] = static_cast<int8_t>(static_cast<int>(i % 127) - 62);
+    std::vector<float> output(rows);
+    const double seconds = measure([&]() {
+        pool.parallel_for([&](unsigned int tid, unsigned int nt) {
+            for (size_t row = rows * tid / nt; row < rows * (tid + 1) / nt; ++row) {
+                output[row] = q4_dot(weights.data() + row * blocks_per_row, input.data(), blocks_per_row);
+            }
+        });
+    });
+    if (seconds > 0.0) profile.cpu_q4_gemv_gbps = weights.size() * sizeof(Q4Block) / (seconds * 1e9);
+}
+
 DeviceProfile probe_cpu_profile(const HostInfo& host) {
     RunOptions opts;
     opts.quick = true;
     opts.warmup_iters = 1;
     opts.measured_iters = 3;
+    opts.suite_transfer = false;
     opts.suite_cache = opts.suite_launch = opts.suite_context = false;
     RunReport report;
     report.generated_at = utc_now_iso8601();
+    report.host = host;
     run_cpu_benchmarks_impl(opts, host, report, true);
-    return make_device_profile(report, discover_cpu_devices(host).front());
+    auto profile = make_device_profile(report, discover_cpu_devices(host).front());
+    probe_cpu_ceilings(host, profile);
+    profile.measured_hbm_bw_gbps = profile.cpu_ddr_bw_gbps;
+    return profile;
 }
 
 } // namespace inferpeak

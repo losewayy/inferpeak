@@ -178,6 +178,7 @@ DeviceProfile make_device_profile(const RunReport& report, const DeviceInfo& dev
     profile.compute_capability = device.compute_capability;
     profile.sm_count = device.sm_count;
     profile.vram_total_mb = device.vram_total_mb;
+    profile.host_ram_mb = report.host.ram_mb;
     profile.reported_l2_bytes = device.l2_cache_bytes;
     const auto peaks = measure_device_peaks(report, device);
     profile.measured_hbm_bw_gbps = peaks.bandwidth_gbps;
@@ -292,6 +293,12 @@ std::string render_device_profile_v1_json(const DeviceProfile& p) {
             << ", \"rows_per_warp\": " << p.preferred_gemv_rows_per_warp << '}';
     }
     if (p.measured_fp32_tflops > 0.0) out << ",\n  \"measured_fp32_tflops\": " << p.measured_fp32_tflops;
+    if (p.host_ram_mb > 0.0) out << ",\n  \"host_ram_mb\": " << p.host_ram_mb;
+    if (p.cpu_ddr_bw_gbps > 0.0) out << ",\n  \"cpu_ddr_bw_gbps\": " << p.cpu_ddr_bw_gbps;
+    if (p.cpu_q4_gemv_gbps > 0.0) out << ",\n  \"cpu_q4_gemv_gbps\": " << p.cpu_q4_gemv_gbps;
+    if (p.pcie_h2d_gbps > 0.0) out << ",\n  \"pcie_h2d_gbps\": " << p.pcie_h2d_gbps;
+    if (p.pcie_d2h_gbps > 0.0) out << ",\n  \"pcie_d2h_gbps\": " << p.pcie_d2h_gbps;
+    if (p.pcie_latency_us > 0.0) out << ",\n  \"pcie_latency_us\": " << p.pcie_latency_us;
     out << "\n}\n";
     return out.str();
 }
@@ -300,21 +307,25 @@ void print_model_estimate(const GgufMeta& model, const DeviceProfile& profile,
                           const ModelEstimate& e, std::ostream& out) {
     constexpr double mib = 1024.0 * 1024.0;
     out << model.architecture << " on " << profile.device_name << " (" << to_string(profile.backend) << ")\n"
-        << "Weights        " << fmt_num(model.weight_bytes / mib, 2) << " MiB\n";
+        << "Weights        " << fmt_num(model.weight_bytes / mib, 2) << " MiB total, "
+        << fmt_num(e.active_weight_bytes / mib, 2) << " MiB active per token\n";
     for (const auto& [type, bytes] : model.bytes_by_type) {
         out << "  " << pad_right(type, 12) << fmt_num(bytes / mib, 2) << " MiB\n";
     }
-    out << "KV cache       " << fmt_num(e.kv_cache_bytes / mib, 2) << " MiB at " << e.context << " tokens\n";
+    out << "KV cache       " << fmt_num(e.kv_cache_bytes / mib, 2) << " MiB at " << e.context
+        << " tokens (" << to_string(e.kv_type) << ")\n";
     if (e.ssm_cache_bytes) out << "SSM cache      " << fmt_num(e.ssm_cache_bytes / mib, 2) << " MiB\n";
     out << "Residency      " << fmt_num(e.total_bytes / mib, 2) << " / " << fmt_num(profile.vram_total_mb, 2)
         << " MiB " << (profile.backend == BackendKind::Cpu ? "RAM" : "VRAM")
-        << " (" << (e.fits_vram ? "fits" : "exceeds capacity") << ")\n"
-        << "Physical ceilings at " << fmt_num(profile.measured_hbm_bw_gbps, 2) << " GB/s\n"
-        << "  Decode       " << fmt_num(e.decode_tok_per_s, 2) << " tok/s\n"
-        << "  Prefill 128  " << fmt_opt_num(e.prefill_pp128_tok_per_s, 2, "unavailable")
-        << (e.prefill_pp128_tok_per_s ? " tok/s\n" : "\n")
-        << "  Prefill 512  " << fmt_opt_num(e.prefill_pp512_tok_per_s, 2, "unavailable")
-        << (e.prefill_pp512_tok_per_s ? " tok/s\n" : "\n");
+        << " (" << e.placement << ")\n";
+    if (e.recommended_cold_expert_path) out << "Cold weights   " << *e.recommended_cold_expert_path << '\n';
+    out << "  Decode       " << (e.decode_tok_per_s > 0.0 ? fmt_num(e.decode_tok_per_s, 2) + " tok/s" : "unavailable") << '\n';
+    auto prefill = [&](uint64_t tokens, const std::optional<double>& rate) {
+        out << "  Prefill " << tokens << "  " << fmt_opt_num(rate, 2, "unavailable") << (rate ? " tok/s\n" : "\n");
+    };
+    prefill(128, e.prefill_pp128_tok_per_s);
+    prefill(512, e.prefill_pp512_tok_per_s);
+    if (e.context != 128 && e.context != 512) prefill(e.context, e.prefill_context_tok_per_s);
 }
 
 std::string render_model_estimate_json(const GgufMeta& model, const DeviceProfile& profile, const ModelEstimate& e) {
@@ -325,7 +336,10 @@ std::string render_model_estimate_json(const GgufMeta& model, const DeviceProfil
         << "  \"device_name\": \"" << json_escape(profile.device_name) << "\",\n"
         << "  \"backend\": \"" << to_string(profile.backend) << "\",\n"
         << "  \"context\": " << e.context << ",\n"
+        << "  \"kv_type\": \"" << to_string(e.kv_type) << "\",\n"
         << "  \"weight_bytes\": " << model.weight_bytes << ",\n"
+        << "  \"active_weight_bytes\": " << e.active_weight_bytes << ",\n"
+        << "  \"active_linear_flops_per_token\": " << e.active_linear_flops_per_token << ",\n"
         << "  \"weight_bytes_by_type\": {";
     bool first = true;
     for (const auto& [type, bytes] : model.bytes_by_type) {
@@ -338,9 +352,16 @@ std::string render_model_estimate_json(const GgufMeta& model, const DeviceProfil
         << "  \"total_bytes\": " << e.total_bytes << ",\n"
         << "  \"vram_total_mb\": " << profile.vram_total_mb << ",\n"
         << "  \"fits_vram\": " << (e.fits_vram ? "true" : "false") << ",\n"
+        << "  \"placement\": \"" << e.placement << "\",\n"
         << "  \"decode_tok_per_s\": " << e.decode_tok_per_s << ",\n"
+        << "  \"hybrid_decode_tok_per_s\": " << fmt_opt_num(e.hybrid_decode_tok_per_s, 6, "null") << ",\n"
+        << "  \"recommended_cold_expert_path\": ";
+    if (e.recommended_cold_expert_path) out << '"' << *e.recommended_cold_expert_path << '"';
+    else out << "null";
+    out << ",\n"
         << "  \"prefill_pp128_tok_per_s\": " << fmt_opt_num(e.prefill_pp128_tok_per_s, 6, "null") << ",\n"
-        << "  \"prefill_pp512_tok_per_s\": " << fmt_opt_num(e.prefill_pp512_tok_per_s, 6, "null") << "\n}\n";
+        << "  \"prefill_pp512_tok_per_s\": " << fmt_opt_num(e.prefill_pp512_tok_per_s, 6, "null") << ",\n"
+        << "  \"prefill_context_tok_per_s\": " << fmt_opt_num(e.prefill_context_tok_per_s, 6, "null") << "\n}\n";
     return out.str();
 }
 

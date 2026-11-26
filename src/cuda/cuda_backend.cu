@@ -718,9 +718,44 @@ std::vector<DeviceInfo> discover_cuda_devices() {
     return out;
 }
 
-DeviceProfile probe_cuda_profile(const DeviceInfo& device) {
+void probe_pcie_ceilings(const DeviceInfo& device, DeviceProfile& profile) {
+    if (cudaSetDevice(device.index) != cudaSuccess) return;
+    constexpr size_t bulk_bytes = 64ULL * 1024 * 1024;
+    constexpr size_t small_bytes = 4 * 1024;
+    struct PinnedBuffer {
+        void* data = nullptr;
+        ~PinnedBuffer() { if (data) cudaFreeHost(data); }
+    } host;
+    CudaBuffer gpu;
+    if (cudaMallocHost(&host.data, bulk_bytes) != cudaSuccess || !gpu.fill(bulk_bytes, nullptr)) return;
+    std::memset(host.data, 2, bulk_bytes);
+
+    cudaEvent_t start = nullptr, stop = nullptr;
+    if (cudaEventCreate(&start) == cudaSuccess && cudaEventCreate(&stop) == cudaSuccess) {
+        RunOptions opts;
+        opts.warmup_iters = 2;
+        opts.measured_iters = 5;
+        auto transfer = [&](void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+            return measure_cuda(opts, nullptr, start, stop, []() {}, [&]() {
+                return cudaMemcpyAsync(dst, src, bytes, kind, nullptr) == cudaSuccess;
+            });
+        };
+        const auto h2d = transfer(gpu.data, host.data, bulk_bytes, cudaMemcpyHostToDevice);
+        const auto d2h = transfer(host.data, gpu.data, bulk_bytes, cudaMemcpyDeviceToHost);
+        if (h2d) profile.pcie_h2d_gbps = bulk_bytes / (h2d->median * 1000.0);
+        if (d2h) profile.pcie_d2h_gbps = bulk_bytes / (d2h->median * 1000.0);
+        const auto small_h2d = transfer(gpu.data, host.data, small_bytes, cudaMemcpyHostToDevice);
+        const auto small_d2h = transfer(host.data, gpu.data, small_bytes, cudaMemcpyDeviceToHost);
+        if (small_h2d && small_d2h) profile.pcie_latency_us = (small_h2d->median + small_d2h->median) / 2.0;
+    }
+    if (start) cudaEventDestroy(start);
+    if (stop) cudaEventDestroy(stop);
+}
+
+DeviceProfile probe_cuda_profile(const DeviceInfo& device, const HostInfo& host) {
     RunReport report;
     report.generated_at = utc_now_iso8601();
+    report.host = host;
     auto profile = make_device_profile(report, device);
     if (cudaSetDevice(device.index) != cudaSuccess) return profile;
     cudaEvent_t start = nullptr, stop = nullptr;
@@ -744,17 +779,25 @@ DeviceProfile probe_cuda_profile(const DeviceInfo& device) {
         constexpr size_t ws_bytes = 16 * 1024 * 1024;
         CublasLtDyn lt;
         lt.init();
-        TensorCoreMatmul matmul(lt);
         CudaBuffer w, x, y, workspace;
-        if (matmul.prepare(m, n, k, false, ws_bytes) && w.fill(n * k * sizeof(half), nullptr) &&
+        if (w.fill(n * k * sizeof(half), nullptr) &&
             x.fill(m * k * sizeof(half), nullptr) && y.allocate(m * n * sizeof(float)) && workspace.allocate(ws_bytes)) {
-            auto stats = measure_cuda(opts, nullptr, start, stop, prepare,
-                                      [&]() { return matmul.run(w, x, y, workspace, nullptr); });
-            if (stats) profile.measured_fp16_tc_tflops = 2.0 * m * n * k / (stats->median * 1e6);
+            for (const bool int8 : {false, true}) {
+                TensorCoreMatmul matmul(lt);
+                if (!matmul.prepare(m, n, k, int8, ws_bytes)) continue;
+                auto stats = measure_cuda(opts, nullptr, start, stop, prepare,
+                                          [&]() { return matmul.run(w, x, y, workspace, nullptr); });
+                if (stats) {
+                    auto& tflops = int8 ? profile.measured_int8_tc_tflops : profile.measured_fp16_tc_tflops;
+                    tflops = 2.0 * m * n * k / (stats->median * 1e6);
+                }
+            }
         }
     }
     if (start) cudaEventDestroy(start);
     if (stop) cudaEventDestroy(stop);
+    probe_pcie_ceilings(device, profile);
+    probe_cpu_ceilings(host, profile);
     return profile;
 }
 

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -211,6 +212,7 @@ struct TempFile {
 void test_device_profile_peaks() {
     using namespace inferpeak;
     RunReport report;
+    report.host.ram_mb = 32768.0;
     auto& device = report.devices.emplace_back();
     device.backend = BackendKind::Cuda;
     auto& roof = report.rooflines.emplace_back();
@@ -233,6 +235,7 @@ void test_device_profile_peaks() {
     std::string err;
     CHECK(load_bench_report_v1_json(render_bench_report_v1_json(report), exported, err));
     CHECK(profile.measured_hbm_bw_gbps == roof.measured_peak_bw_gbps &&
+          profile.host_ram_mb == report.host.ram_mb &&
           profile.measured_hbm_bw_gbps == exported.devices.at(0).peak_bandwidth_gbps &&
           profile.measured_fp16_tc_tflops == *report.benchmarks.at(0).metrics.achieved_tflops &&
           profile.measured_fp16_tc_tflops == exported.devices.at(0).peak_tflops_fp16 &&
@@ -261,6 +264,12 @@ void test_device_profile_roundtrip() {
     p.mmq_crossover_m = 8;
     p.preferred_gemv_warps = 4;
     p.preferred_gemv_rows_per_warp = 2;
+    p.host_ram_mb = 32736.5;
+    p.cpu_ddr_bw_gbps = 63.4;
+    p.cpu_q4_gemv_gbps = 38.2;
+    p.pcie_h2d_gbps = 24.5;
+    p.pcie_d2h_gbps = 23.1;
+    p.pcie_latency_us = 8.21;
     const TempFile file(".json");
     const auto json = inferpeak::render_device_profile_v1_json(p);
     std::ofstream(file.path, std::ios::binary) << json;
@@ -270,62 +279,81 @@ void test_device_profile_roundtrip() {
     if (inferpeak::render_device_profile_v1_json(restored) != json) {
         throw std::runtime_error("Device profile did not round-trip");
     }
+    CHECK(restored.host_ram_mb == p.host_ram_mb);
+    CHECK(restored.cpu_ddr_bw_gbps == p.cpu_ddr_bw_gbps);
+    CHECK(restored.cpu_q4_gemv_gbps == p.cpu_q4_gemv_gbps);
+    CHECK(restored.pcie_h2d_gbps == p.pcie_h2d_gbps);
+    CHECK(restored.pcie_d2h_gbps == p.pcie_d2h_gbps);
+    CHECK(restored.pcie_latency_us == p.pcie_latency_us);
+
+    p.host_ram_mb = p.cpu_ddr_bw_gbps = p.cpu_q4_gemv_gbps = p.pcie_h2d_gbps = p.pcie_d2h_gbps = p.pcie_latency_us = 0;
+    std::ofstream(file.path, std::ios::binary) << inferpeak::render_device_profile_v1_json(p);
+    CHECK(inferpeak::load_device_profile_file(file.path.string(), restored, err));
+    CHECK(restored.host_ram_mb == 0 && restored.cpu_q4_gemv_gbps == 0 && restored.pcie_h2d_gbps == 0);
 }
 
-void test_gguf_estimate() {
+struct GgufFixture {
     std::ostringstream data;
-    auto number = [&](uint64_t value, int bytes) {
+    void number(uint64_t value, int bytes) {
         for (int i = 0; i < bytes; ++i) data.put(static_cast<char>((value >> (8 * i)) & 0xff));
-    };
-    auto string = [&](std::string_view value) {
+    }
+    void string(std::string_view value) {
         number(value.size(), 8);
         data << value;
-    };
-    auto parameter = [&](const char* name, uint32_t value) {
+    }
+    void parameter(const char* name, uint32_t value) {
         string(std::string("test.") + name);
         number(4, 4); // UINT32
         number(value, 4);
-    };
-    auto tensor = [&](const char* name, uint64_t rows, uint32_t type, uint64_t offset) {
+    }
+    void tensor(std::string_view name, std::initializer_list<uint64_t> dims, uint32_t type, uint64_t offset) {
         string(name);
-        number(2, 4);
-        number(32, 8);
-        number(rows, 8);
+        number(dims.size(), 4);
+        for (auto dim : dims) number(dim, 8);
         number(type, 4);
         number(offset, 8);
-    };
-    data << "GGUF";
-    number(2, 4);
-    number(2, 8);
-    number(13, 8);
-    string("general.architecture");
-    number(8, 4); // STRING
-    string("test");
-    string("tokenizer.ggml.tokens");
-    number(9, 4); // ARRAY
-    number(8, 4); // STRING
-    number(2, 8);
-    string("first");
-    string("second");
-    parameter("block_count", 2);
-    parameter("embedding_length", 32);
-    parameter("attention.head_count", 4);
-    parameter("attention.head_count_kv", 2);
-    parameter("attention.key_length", 8);
-    parameter("attention.value_length", 4);
-    parameter("ssm.inner_size", 32);
-    parameter("ssm.state_size", 4);
-    parameter("ssm.group_count", 2);
-    parameter("ssm.conv_kernel", 3);
-    parameter("full_attention_interval", 2);
-    tensor("blk.1.attn_q.weight", 8, 2, 0); // Q4_0
-    tensor("token_embd.weight", 4, 1, 160); // F16
+    }
+    GgufFixture(uint64_t tensors, uint64_t metadata) {
+        data << "GGUF";
+        number(2, 4);
+        number(tensors, 8);
+        number(metadata, 8);
+        string("general.architecture");
+        number(8, 4); // STRING
+        string("test");
+    }
+    inferpeak::GgufMeta load(size_t tensor_bytes) const {
+        const auto header = data.str();
+        const auto padded = (header.size() + 31) / 32 * 32;
+        const TempFile file(".gguf");
+        std::ofstream(file.path, std::ios::binary) << header << std::string(padded - header.size() + tensor_bytes, '\0');
+        return inferpeak::load_gguf_meta(file.path.string());
+    }
+};
 
-    const auto header = data.str();
-    const auto padded = (header.size() + 31) / 32 * 32;
-    const TempFile file(".gguf");
-    std::ofstream(file.path, std::ios::binary) << header << std::string(padded - header.size() + 416, '\0');
-    const auto model = inferpeak::load_gguf_meta(file.path.string());
+void test_gguf_estimate() {
+    GgufFixture fixture(2, 13);
+    fixture.string("tokenizer.ggml.tokens");
+    fixture.number(9, 4); // ARRAY
+    fixture.number(8, 4); // STRING
+    fixture.number(2, 8);
+    fixture.string("first");
+    fixture.string("second");
+    fixture.parameter("block_count", 2);
+    fixture.parameter("embedding_length", 32);
+    fixture.parameter("attention.head_count", 4);
+    fixture.parameter("attention.head_count_kv", 2);
+    fixture.parameter("attention.key_length", 8);
+    fixture.parameter("attention.value_length", 4);
+    fixture.parameter("ssm.inner_size", 32);
+    fixture.parameter("ssm.state_size", 4);
+    fixture.parameter("ssm.group_count", 2);
+    fixture.parameter("ssm.conv_kernel", 3);
+    fixture.parameter("full_attention_interval", 2);
+    fixture.tensor("blk.1.attn_q.weight", {32, 8}, 2, 0); // Q4_0
+    fixture.tensor("token_embd.weight", {32, 4}, 1, 160); // F16
+
+    auto model = fixture.load(416);
     if (model.architecture != "test" || model.tensors.size() != 2 || model.weight_bytes != 400 ||
         model.bytes_by_type.at("Q4_0") != 144 || model.bytes_by_type.at("F16") != 256 ||
         model.tensors[0].dimensions != std::vector<uint64_t>{32, 8}) {
@@ -346,6 +374,14 @@ void test_gguf_estimate() {
         std::abs(e.prefill_pp512_tok_per_s.value_or(0.0) - 1e10 / 25392) >= 1e-6) {
         throw std::runtime_error("Unexpected compute-bound prefill ceiling");
     }
+    profile.measured_hbm_bw_gbps = 10.0;
+    e = inferpeak::estimate_model(model, 16, profile);
+    CHECK(std::abs(e.prefill_context_tok_per_s.value_or(0.0) - 1e10 / 1584) < 1e-6);
+    profile.measured_int8_tc_tflops = 0.04;
+    e = inferpeak::estimate_model(model, 16, profile);
+    CHECK(std::abs(e.prefill_context_tok_per_s.value_or(0.0) - 1e10 / (1072 + 512.0 / 4)) < 1e-6);
+    profile.measured_hbm_bw_gbps = 1.0;
+    profile.measured_int8_tc_tflops = 0.0;
 
     profile.measured_fp16_tc_tflops = 10.0;
     profile.vram_total_mb = 0.001;
@@ -354,6 +390,77 @@ void test_gguf_estimate() {
     if (e.fits_vram || std::abs(e.prefill_pp128_tok_per_s.value_or(0.0) - 1e9 / bytes_per_token) >= 1e-6) {
         throw std::runtime_error("Unexpected VRAM fit or bandwidth-bound prefill ceiling");
     }
+    CHECK(e.placement == "oom" && e.decode_tok_per_s == 0.0);
+
+    profile.vram_total_mb = 1024;
+    model.parameters["test.attention.key_length"] = {64};
+    model.parameters["test.attention.value_length"] = {64};
+    constexpr uint64_t context = 256 * 1024;
+    const auto f16 = inferpeak::estimate_model(model, context, profile);
+    const auto q8 = inferpeak::estimate_model(model, context, profile, inferpeak::KvType::Q8_0);
+    CHECK(f16.kv_cache_bytes == context * 512);
+    CHECK(q8.kv_cache_bytes == context * 272);
+    CHECK(q8.kv_cache_bytes * 32 == f16.kv_cache_bytes * 17);
+    CHECK(f16.total_bytes - q8.total_bytes == f16.kv_cache_bytes - q8.kv_cache_bytes);
+    model.parameters["test.attention.key_length"] = {33};
+    model.parameters["test.attention.value_length"] = {32};
+    CHECK(inferpeak::estimate_model(model, 1, profile, inferpeak::KvType::Q8_0).kv_cache_bytes == 2 * 3 * 34);
+}
+
+void test_sparse_moe_estimate() {
+    using namespace inferpeak;
+    constexpr uint64_t experts = 128, top_k = 8, matrix_bytes = 18 * 16, matrix_flops = 2 * 32 * 16;
+    constexpr uint64_t routed_bytes = 2 * matrix_bytes * experts;
+    constexpr uint64_t full_bytes = matrix_bytes + routed_bytes;
+    constexpr uint64_t active_bytes = matrix_bytes * (1 + 2 * top_k);
+    GgufFixture fixture(2 + experts, 5);
+    fixture.parameter("expert_count", experts);
+    fixture.parameter("expert_used_count", top_k);
+    fixture.parameter("expert_feed_forward_length", 16);
+    fixture.parameter("expert_shared_feed_forward_length", 16);
+    fixture.tensor("blk.0.ffn_up_exps.weight", {32, 16, experts}, 2, 0);
+    fixture.tensor("blk.0.ffn_gate_shexp.weight", {32, 16}, 2, matrix_bytes * experts);
+    for (uint64_t expert = 0; expert < experts; ++expert) {
+        fixture.tensor("blk.0.ffn_down." + std::to_string(expert) + ".weight", {32, 16}, 2,
+                       matrix_bytes * (experts + 1 + expert));
+    }
+    auto model = fixture.load(full_bytes);
+    CHECK(model.parameters.at("test.expert_feed_forward_length").front() == 16);
+    CHECK(model.parameters.at("test.expert_shared_feed_forward_length").front() == 16);
+
+    constexpr double mib = 1024 * 1024;
+    DeviceProfile profile;
+    profile.backend = BackendKind::Cuda;
+    profile.vram_total_mb = full_bytes / mib;
+    profile.measured_hbm_bw_gbps = 100;
+    const auto sparse = estimate_model(model, 128, profile);
+    CHECK(sparse.placement == "gpu_resident");
+    CHECK(sparse.total_bytes == full_bytes && sparse.active_weight_bytes == active_bytes);
+    CHECK(sparse.active_linear_flops_per_token == matrix_flops * (1 + 2 * top_k));
+    model.parameters["test.expert_used_count"] = {experts};
+    const auto dense = estimate_model(model, 128, profile);
+    CHECK(dense.active_weight_bytes == full_bytes);
+    CHECK(std::abs(sparse.decode_tok_per_s / dense.decode_tok_per_s - double(full_bytes) / active_bytes) < 1e-9);
+    model.parameters["test.expert_used_count"] = {top_k};
+
+    profile.vram_total_mb = (matrix_bytes + routed_bytes / 2) / mib;
+    profile.host_ram_mb = routed_bytes / 2 / mib;
+    profile.cpu_q4_gemv_gbps = 20;
+    profile.pcie_h2d_gbps = 10;
+    const auto cpu = estimate_model(model, 128, profile);
+    const double cold_bytes = matrix_bytes * top_k;
+    const double hot_seconds = (active_bytes - cold_bytes) / 100e9;
+    CHECK(cpu.placement == "hybrid_offload" && !cpu.fits_vram);
+    CHECK(cpu.recommended_cold_expert_path == "cpu_in_place");
+    CHECK(cpu.hybrid_decode_tok_per_s == cpu.decode_tok_per_s);
+    CHECK(std::abs(cpu.decode_tok_per_s * (hot_seconds + cold_bytes / 20e9) - 1.0) < 1e-9);
+    profile.pcie_h2d_gbps = 40;
+    const auto pcie = estimate_model(model, 128, profile);
+    CHECK(pcie.recommended_cold_expert_path == "pcie_stream");
+    CHECK(std::abs(pcie.decode_tok_per_s * (hot_seconds + cold_bytes / 40e9) - 1.0) < 1e-9);
+    const auto json = render_model_estimate_json(model, profile, pcie);
+    CHECK(json.find("\"placement\": \"hybrid_offload\"") != std::string::npos);
+    CHECK(json.find("\"recommended_cold_expert_path\": \"pcie_stream\"") != std::string::npos);
 }
 
 } // namespace
@@ -367,6 +474,7 @@ int main() try {
     test_json_roundtrip_and_diff();
     test_device_profile_roundtrip();
     test_gguf_estimate();
+    test_sparse_moe_estimate();
     std::cout << "inferpeak_tests: all unit tests passed\n";
     return 0;
 } catch (const std::exception& e) {

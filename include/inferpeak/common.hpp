@@ -250,6 +250,12 @@ struct DeviceProfile {
     int mmq_crossover_m = 0;
     int preferred_gemv_warps = 0;
     int preferred_gemv_rows_per_warp = 0;
+    double host_ram_mb = 0.0; // MiB, like HostInfo::ram_mb
+    double cpu_ddr_bw_gbps = 0.0;
+    double cpu_q4_gemv_gbps = 0.0;
+    double pcie_h2d_gbps = 0.0;
+    double pcie_d2h_gbps = 0.0;
+    double pcie_latency_us = 0.0;
 };
 
 struct RunOptions {
@@ -271,6 +277,7 @@ struct RunOptions {
     std::string out_md;
     std::string out_html;
     std::string out_profile;
+    std::string out_probe_profile;
     std::string compare_base_json;
     std::string diff_base_json;
     std::string diff_target_json;
