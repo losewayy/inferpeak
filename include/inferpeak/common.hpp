@@ -1,14 +1,28 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace inferpeak {
 
 inline constexpr const char* kVersion = "0.2.0";
+
+inline std::string format_device_uuid(const void* data) {
+    static constexpr char hex[] = "0123456789abcdef";
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    std::string uuid;
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) uuid += '-';
+        uuid += hex[bytes[i] >> 4];
+        uuid += hex[bytes[i] & 15];
+    }
+    return uuid;
+}
 
 enum class BackendKind {
     Cuda,
@@ -139,6 +153,8 @@ struct BenchmarkEntry {
     BenchmarkMetrics metrics;
     std::string status = "pass"; // pass | fail | skip
     std::string notes;
+    bool expected_skip = false;
+    std::string skip_reason;
 };
 
 struct HostInfo {
@@ -157,6 +173,8 @@ struct DeviceInfo {
     std::string name;
     BackendKind backend = BackendKind::Cpu;
     std::string vendor;
+    std::string pci_bus_id;
+    std::string device_uuid;
     std::string driver_version;
     std::string runtime_version;
     std::string compute_capability;
@@ -232,6 +250,8 @@ struct DeviceProfile {
     std::string generated_at;
     std::string device_name;
     BackendKind backend = BackendKind::Cpu;
+    int device_index = 0;
+    std::string device_uuid;
     std::string compute_capability;
     int sm_count = 0;
     double vram_total_mb = 0.0; // MiB, like DeviceInfo
@@ -262,6 +282,7 @@ struct RunOptions {
     bool run_cuda = true;
     bool run_vulkan = true;
     bool run_cpu = true;
+    int device_index = -1; // CUDA ordinal, or Vulkan ordinal for a Vulkan-only run
     int vulkan_device_filter = -1; // -1 = all Vulkan devices
     bool suite_transfer = true;
     bool suite_cache = true;
@@ -273,6 +294,11 @@ struct RunOptions {
     bool list_devices = false;
     int warmup_iters = 5;
     int measured_iters = 25;
+    bool explicit_iters = false;
+
+    int probe_iters(int quick_default, int full_default) const {
+        return explicit_iters ? measured_iters : std::min(measured_iters, quick ? quick_default : full_default);
+    }
     std::string out_json;
     std::string out_md;
     std::string out_html;
@@ -287,18 +313,20 @@ struct RunOptions {
 // NVML dynamic loader
 class NvmlSession {
 public:
-    NvmlSession();
+    explicit NvmlSession(const std::string& pci_bus_id);
     ~NvmlSession();
     NvmlSession(const NvmlSession&) = delete;
     NvmlSession& operator=(const NvmlSession&) = delete;
 
     bool is_available() const { return available_; }
+    bool matches_pci_bus_id(std::string_view pci_bus_id) const;
     ClockTempSample sample(double timestamp_ms) const;
     std::string gpu_name() const { return gpu_name_; }
     std::string driver_version() const { return driver_version_; }
 
 private:
     bool available_ = false;
+    std::string pci_bus_id_;
     void* lib_ = nullptr;
     void* dev_ = nullptr;
     std::string gpu_name_;

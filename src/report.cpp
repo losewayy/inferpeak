@@ -170,11 +170,22 @@ void draw_ascii_roofline(const RooflineDiagnostic& r, std::ostream& out) {
 
 } // namespace
 
+bool has_valid_measurement(const BenchmarkEntry& entry) {
+    return entry.status == "pass" && entry.timing && entry.timing->samples_count > 0 &&
+           std::isfinite(entry.timing->median) && entry.timing->median > 0.0;
+}
+
+bool is_expected_skip(const BenchmarkEntry& entry) {
+    return entry.status == "skip" && entry.expected_skip && !entry.notes.empty();
+}
+
 DeviceProfile make_device_profile(const RunReport& report, const DeviceInfo& device) {
     DeviceProfile profile;
     profile.generated_at = report.generated_at;
     profile.device_name = device.name;
     profile.backend = device.backend;
+    profile.device_index = device.index;
+    profile.device_uuid = device.device_uuid;
     profile.compute_capability = device.compute_capability;
     profile.sm_count = device.sm_count;
     profile.vram_total_mb = device.vram_total_mb;
@@ -268,6 +279,8 @@ std::string render_device_profile_v1_json(const DeviceProfile& p) {
         << "{\n  \"schema_version\": \"device_profile.v1\",\n"
         << "  \"generated_at\": \"" << json_escape(p.generated_at) << "\",\n"
         << "  \"device_name\": \"" << json_escape(p.device_name) << "\",\n"
+        << "  \"device_index\": " << p.device_index << ",\n"
+        << "  \"device_uuid\": \"" << json_escape(p.device_uuid) << "\",\n"
         << "  \"backend\": \"" << to_string(p.backend) << "\",\n"
         << "  \"compute_capability\": \"" << json_escape(p.compute_capability) << "\",\n"
         << "  \"sm_count\": " << p.sm_count << ",\n"
@@ -428,14 +441,13 @@ void print_terminal_report(const RunReport& report, std::ostream& out) {
     out << std::string(118, '-') << "\n";
 
     for (const auto& b : report.benchmarks) {
-        if (b.status == "skip") continue;
         std::string dev_tag = std::string(to_string(b.backend)) + ":" + std::to_string(b.device_index);
         std::string med_s = b.timing ? fmt_num(b.timing->median, 2) : "-";
         std::string iqr_s = b.timing ? fmt_num(b.timing->iqr, 2) : "-";
         std::string bw_s = fmt_opt_num(b.metrics.achieved_bandwidth_gbps, 2);
         std::string tf_s = fmt_opt_num(b.metrics.achieved_tflops, 3);
         std::string ai_s = fmt_opt_num(b.metrics.arithmetic_intensity_flops_per_byte, 1);
-        std::string diag = b.metrics.bottleneck ? to_display(*b.metrics.bottleneck) : b.status;
+        std::string diag = b.status == "pass" && b.metrics.bottleneck ? to_display(*b.metrics.bottleneck) : b.status;
 
         out << pad_right(dev_tag, 9) << " "
             << pad_right(b.suite, 9) << " "
@@ -445,7 +457,9 @@ void print_terminal_report(const RunReport& report, std::ostream& out) {
             << pad_left(bw_s, 9) << " "
             << pad_left(tf_s, 8) << " "
             << pad_left(ai_s, 7) << " "
-            << pad_right(diag, 16) << "\n";
+            << pad_right(diag, 16);
+        if (b.status != "pass") out << " (" << b.notes << ")";
+        out << "\n";
     }
     out << "\nTotal cases: " << report.benchmarks.size() << "\n";
 }
@@ -498,7 +512,6 @@ std::string render_markdown_report(const RunReport& report) {
     oss << "| Device | Suite | Case | Dtype | Median (us) | IQR (us) | P95 (us) | BW (GB/s) | TFLOP/s | Ceiling % | Decode tok/s | Diagnosis |\n";
     oss << "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n";
     for (const auto& b : report.benchmarks) {
-        if (b.status == "skip") continue;
         oss << "| " << to_string(b.backend) << ":" << b.device_index
             << " | " << b.suite
             << " | " << b.name
@@ -510,7 +523,9 @@ std::string render_markdown_report(const RunReport& report) {
             << " | " << fmt_opt_num(b.metrics.achieved_tflops, 3)
             << " | " << fmt_opt_num(b.metrics.theoretical_ceiling_pct, 1)
             << " | " << fmt_opt_num(b.metrics.decode_tok_per_s, 1)
-            << " | " << (b.metrics.bottleneck ? to_display(*b.metrics.bottleneck) : b.status) << " |\n";
+            << " | " << (b.status == "pass" && b.metrics.bottleneck ? to_display(*b.metrics.bottleneck) : b.status);
+        if (b.status != "pass") oss << " (" << b.notes << ")";
+        oss << " |\n";
     }
     return oss.str();
 }
@@ -520,11 +535,11 @@ std::string render_bench_report_v1_json(const RunReport& report) {
     std::ostringstream oss;
     int passed = 0, failed = 0, skipped = 0;
     for (const auto& b : report.benchmarks) {
-        if (b.status == "pass") ++passed;
-        else if (b.status == "fail") ++failed;
-        else ++skipped;
+        if (has_valid_measurement(b)) ++passed;
+        else if (is_expected_skip(b)) ++skipped;
+        else ++failed;
     }
-    std::string overall = (failed == 0) ? (skipped > 0 && passed == 0 ? "partial" : "pass") : (passed > 0 ? "partial" : "fail");
+    const char* overall = passed == 0 || failed ? "fail" : (skipped ? "partial" : "pass");
 
     oss << "{\n";
     oss << "  \"schema_version\": \"bench_report.v1\",\n";
@@ -553,6 +568,7 @@ std::string render_bench_report_v1_json(const RunReport& report) {
         const auto peaks = measure_device_peaks(report, d);
         oss << "      {\n";
         oss << "        \"index\": " << d.index << ",\n";
+        if (!d.device_uuid.empty()) oss << "        \"device_uuid\": \"" << json_escape(d.device_uuid) << "\",\n";
         oss << "        \"name\": \"" << json_escape(d.name) << "\",\n";
         oss << "        \"backend\": \"" << to_string(d.backend) << "\",\n";
         oss << "        \"vendor\": \"" << json_escape(d.vendor) << "\",\n";
@@ -621,11 +637,13 @@ std::string render_bench_report_v1_json(const RunReport& report) {
         }
         oss << "},\n";
 
-        if (b.timing.has_value()) {
+        const bool invalid_timing = b.status == "pass" && !has_valid_measurement(b);
+        const bool failed_entry = !has_valid_measurement(b) && !is_expected_skip(b);
+        if (b.timing.has_value() && !failed_entry) {
             const auto& t = *b.timing;
             oss << "      \"timing\": {\n";
             oss << "        \"unit\": \"" << json_escape(t.unit) << "\",\n";
-            oss << "        \"samples_count\": " << std::max(1, t.samples_count) << ",\n";
+            oss << "        \"samples_count\": " << t.samples_count << ",\n";
             oss << "        \"median\": "; write_json_num(oss, t.median); oss << ",\n";
             oss << "        \"iqr\": "; write_json_num(oss, t.iqr); oss << ",\n";
             oss << "        \"p95\": "; write_json_num(oss, t.p95); oss << ",\n";
@@ -689,9 +707,15 @@ std::string render_bench_report_v1_json(const RunReport& report) {
             oss << "\"" << json_escape(v) << "\"";
         }
         oss << "\n      },\n";
-        oss << "      \"status\": \"" << json_escape(b.status) << "\"";
-        if (!b.notes.empty()) {
+        oss << "      \"status\": \"" << (failed_entry ? "fail" : json_escape(b.status)) << "\"";
+        if (invalid_timing) {
+            oss << ",\n      \"notes\": \"Probe did not produce valid timing samples\"";
+        } else if (!b.notes.empty()) {
             oss << ",\n      \"notes\": \"" << json_escape(b.notes) << "\"";
+        }
+        if (is_expected_skip(b)) {
+            oss << ",\n      \"expected_skip\": true";
+            if (!b.skip_reason.empty()) oss << ",\n      \"skip_reason\": \"" << json_escape(b.skip_reason) << "\"";
         }
         oss << "\n    }" << (i + 1 < report.benchmarks.size() ? "," : "") << "\n";
     }

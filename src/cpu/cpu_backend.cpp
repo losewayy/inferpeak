@@ -514,8 +514,8 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
             std::vector<float> C(static_cast<size_t>(cfg.M) * cfg.N, 0.0f);
 
             std::vector<double> samples;
-            int n_it = opts.quick ? std::min(iters, 7) : std::min(iters, 11);
-            for (int it = -2; it < n_it; ++it) {
+            const int n_it = opts.probe_iters(7, 11);
+            for (int it = -warmup; it < n_it; ++it) {
                 if (it >= 0) flush_cpu_cache();
                 auto t0 = Clock::now();
                 // Tile M by 4, N by 16 (AVX2 2x8 registers)
@@ -624,8 +624,8 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
                 std::vector<float> Y_q4(static_cast<size_t>(M) * g.N, 0.0f);
 
                 std::vector<double> s_fp16, s_q8, s_q4;
-                int n_it = opts.quick ? 7 : 13;
-                for (int it = -2; it < n_it; ++it) {
+                const int n_it = opts.probe_iters(7, 13);
+                for (int it = -warmup; it < n_it; ++it) {
                     // Interleaved A-B-C timing with cache flush
                     if (it >= 0) flush_cpu_cache();
                     auto a0 = Clock::now();
@@ -807,8 +807,8 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
 
         for (int seq : seq_lens) {
             std::vector<double> s_gqa, s_gdn;
-            int n_it = opts.quick ? 7 : 13;
-            for (int it = -2; it < n_it; ++it) {
+            const int n_it = opts.probe_iters(7, 13);
+            for (int it = -warmup; it < n_it; ++it) {
                 if (it >= 0) flush_cpu_cache();
                 auto t0 = Clock::now();
                 pool.parallel_for([&](unsigned int tid, unsigned int nt) {

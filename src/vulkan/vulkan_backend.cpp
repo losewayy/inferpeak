@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <vector>
@@ -110,6 +111,9 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
 
         VkPhysicalDeviceSubgroupProperties sg_props{};
         sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        VkPhysicalDeviceIDProperties id_props{};
+        id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        sg_props.pNext = &id_props;
 
         VkPhysicalDeviceDriverProperties drv_props{};
         drv_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
@@ -119,6 +123,7 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
         props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         props2.pNext = &drv_props;
         vkGetPhysicalDeviceProperties2(pd, &props2);
+        cap.info.device_uuid = format_device_uuid(id_props.deviceUUID);
 
         const auto& p = props2.properties;
         cap.timestamp_period_ns = p.limits.timestampPeriod;
@@ -134,6 +139,19 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
             }
             return false;
         };
+
+        if (has_ext(VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) {
+            VkPhysicalDevicePCIBusInfoPropertiesEXT pci{};
+            pci.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 pci_props{};
+            pci_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            pci_props.pNext = &pci;
+            vkGetPhysicalDeviceProperties2(pd, &pci_props);
+            std::ostringstream bus_id;
+            bus_id << std::hex << std::setfill('0') << std::setw(4) << pci.pciDomain << ':'
+                   << std::setw(2) << pci.pciBus << ':' << std::setw(2) << pci.pciDevice << '.' << pci.pciFunction;
+            cap.info.pci_bus_id = bus_id.str();
+        }
 
         cap.has_coop_matrix_ext = has_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
         cap.has_16bit_storage = has_ext(VK_KHR_16BIT_STORAGE_EXTENSION_NAME) || (p.apiVersion >= VK_API_VERSION_1_1);
@@ -509,11 +527,11 @@ struct VkPipe {
 
 template <typename RecordFn>
 double submit_and_time_us(VkContext& ctx, VkCommandBuffer cmd, VkFence fence, RecordFn&& record_fn, bool prefer_timestamp = true) {
-    vkResetCommandBuffer(cmd, 0);
+    if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) return -1.0;
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
+    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return -1.0;
 
     bool use_ts = prefer_timestamp && (ctx.query_pool != VK_NULL_HANDLE);
     if (use_ts) {
@@ -540,17 +558,15 @@ double submit_and_time_us(VkContext& ctx, VkCommandBuffer cmd, VkFence fence, Re
                              0, 1, &mb_end, 0, nullptr, 0, nullptr);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ctx.query_pool, 1);
     }
-    vkEndCommandBuffer(cmd);
-
-    vkResetFences(ctx.dev, 1, &fence);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS || vkResetFences(ctx.dev, 1, &fence) != VK_SUCCESS) return -1.0;
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
 
     auto t0 = Clock::now();
-    vkQueueSubmit(ctx.queue, 1, &si, fence);
-    vkWaitForFences(ctx.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    if (vkQueueSubmit(ctx.queue, 1, &si, fence) != VK_SUCCESS ||
+        vkWaitForFences(ctx.dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -1.0;
     auto t1 = Clock::now();
     double host_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
 
@@ -601,11 +617,11 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cbai.commandBufferCount = 1;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
-        vkAllocateCommandBuffers(ctx.dev, &cbai, &cmd);
+        if (vkAllocateCommandBuffers(ctx.dev, &cbai, &cmd) != VK_SUCCESS) continue;
 
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
         VkFence fence = VK_NULL_HANDLE;
-        vkCreateFence(ctx.dev, &fci, nullptr, &fence);
+        if (vkCreateFence(ctx.dev, &fci, nullptr, &fence) != VK_SUCCESS) continue;
 
         // L2 flush buffer (64MB or 1/8th VRAM)
         uint64_t max_safe_alloc = std::min<uint64_t>(cap.max_storage_buffer_range,
@@ -616,7 +632,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
         ctx.alloc_buffer(flush_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, flush_dst);
         VkPipe pipe_copy;
         bool has_copy = pipe_copy.create(ctx, spv::copy_vec4_words, spv::copy_vec4_size, 2, 8);
-        if (has_copy) pipe_copy.bind_buffers({&flush_src, &flush_dst});
+        if (has_copy && flush_src.buf && flush_dst.buf) pipe_copy.bind_buffers({&flush_src, &flush_dst});
 
         auto flush_l2 = [&]() {
             if (!has_copy || !flush_src.buf || !flush_dst.buf) return;
@@ -639,10 +655,23 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
         double measured_peak_fp16 = 0.0;
         double measured_peak_fp32 = 0.0;
         std::string dev_prefix = "vk" + std::to_string(cap.info.index);
-        bool is_nvidia = (cap.info.vendor == "NVIDIA");
+        auto record_skip = [&](const char* suite, const std::string& suffix, const std::string& name,
+                               const char* reason, bool expected) {
+            BenchmarkEntry e;
+            e.id = dev_prefix + "." + suite + "." + suffix;
+            e.suite = suite;
+            e.name = name;
+            e.backend = BackendKind::Vulkan;
+            e.device_index = cap.info.index;
+            e.status = "skip";
+            e.notes = reason;
+            e.expected_skip = expected;
+            report.benchmarks.push_back(std::move(e));
+        };
+        const bool matches_nvml = nvml.matches_pci_bus_id(cap.info.pci_bus_id);
         auto run_t0 = Clock::now();
         auto add_nvml_sample = [&](TimingStats& ts) {
-            if (is_nvidia && nvml.is_available()) {
+            if (matches_nvml) {
                 double ms = std::chrono::duration<double, std::milli>(Clock::now() - run_t0).count();
                 ts.clock_temp_samples.push_back(nvml.sample(ms));
             }
@@ -670,11 +699,27 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                              dev_b);
-            if (stage.mapped) std::memset(stage.mapped, 0x3C, cap_transfer);
+            const bool buffers_ready = stage.mapped && dev_a.buf && dev_b.buf;
+            if (buffers_ready) std::memset(stage.mapped, 0x3C, cap_transfer);
 
             std::vector<std::pair<uint64_t, double>> h2d_fit;
+            if (opts.quick) sizes.pop_back();
             for (uint64_t sz : sizes) {
-                if (sz > cap_transfer) continue;
+                if (sz > cap_transfer || !buffers_ready) {
+                    BenchmarkEntry e;
+                    e.id = dev_prefix + ".transfer.unavailable." + format_bytes_label(sz);
+                    e.suite = "transfer";
+                    e.name = "Transfer probes " + format_bytes_label(sz);
+                    e.backend = BackendKind::Vulkan;
+                    e.device_index = cap.info.index;
+                    e.shape["bytes"] = static_cast<int64_t>(sz);
+                    e.status = "skip";
+                    e.expected_skip = sz > cap_transfer;
+                    e.notes = e.expected_skip ? "Transfer size exceeds the device buffer limit"
+                                              : "Could not allocate or map Vulkan transfer buffers";
+                    report.benchmarks.push_back(std::move(e));
+                    continue;
+                }
                 std::vector<double> s_h2d, s_d2h, s_d2d, s_bidir;
                 for (int it = -warmup; it < iters; ++it) {
                     double us_h2d = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
@@ -705,7 +750,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                 auto add_xfer = [&](const char* kind, const char* label, const std::vector<double>& smp, uint64_t bytes_traffic, bool record_bw) {
                     auto ts = compute_timing_stats(smp, "us");
                     add_nvml_sample(ts);
-                    double bw = static_cast<double>(bytes_traffic) / (ts.median * 1000.0);
+                    double bw = ts.median > 0.0 ? static_cast<double>(bytes_traffic) / (ts.median * 1000.0) : 0.0;
                     if (record_bw) measured_peak_bw = std::max(measured_peak_bw, bw);
                     BenchmarkEntry e;
                     e.id = dev_prefix + ".transfer." + kind + "." + format_bytes_label(sz);
@@ -722,7 +767,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     return ts.median;
                 };
                 double med_h2d = add_xfer("h2d_stage", "Stage H2D", s_h2d, sz, false);
-                h2d_fit.push_back({sz, med_h2d});
+                if (med_h2d > 0.0) h2d_fit.push_back({sz, med_h2d});
                 add_xfer("d2h_stage", "Stage D2H", s_d2h, sz, false);
                 add_xfer("vram_d2d", "VRAM D2D", s_d2d, sz * 2ULL, sz >= 64ULL * 1024 * 1024 || sz == cap_transfer);
                 add_xfer("bidir", "Bidir H2D+D2H", s_bidir, sz, false);
@@ -743,7 +788,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             ctx.alloc_buffer(max_ws, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, ws_buf);
             ctx.alloc_buffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, sink_buf);
             VkPipe pipe_cache;
-            if (pipe_cache.create(ctx, spv::cache_ladder_words, spv::cache_ladder_size, 2, 8)) {
+            if (ws_buf.buf && sink_buf.buf && pipe_cache.create(ctx, spv::cache_ladder_words, spv::cache_ladder_size, 2, 8)) {
                 pipe_cache.bind_buffers({&ws_buf, &sink_buf});
                 const std::vector<uint64_t> ws_sizes = {
                     4ULL * 1024, 16ULL * 1024, 64ULL * 1024, 256ULL * 1024,
@@ -751,7 +796,12 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     64ULL * 1024 * 1024, 256ULL * 1024 * 1024
                 };
                 for (uint64_t ws : ws_sizes) {
-                    if (ws > max_ws) continue;
+                    if (ws > max_ws) {
+                        const auto label = format_bytes_label(ws);
+                        record_skip("cache", "read." + label, "Cache ladder " + label,
+                                    "Working set exceeds the device buffer limit", true);
+                        continue;
+                    }
                     uint32_t ws_vec4 = static_cast<uint32_t>(ws / 16ULL);
                     uint32_t repeats = static_cast<uint32_t>(std::max<uint64_t>(1, (128ULL * 1024 * 1024) / ws));
                     if (ws <= 64ULL * 1024) repeats = 2048u;
@@ -795,7 +845,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             VkBuf noop_buf;
             ctx.alloc_buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, noop_buf);
             VkPipe pipe_noop;
-            if (pipe_noop.create(ctx, spv::noop_words, spv::noop_size, 1, 4)) {
+            if (noop_buf.buf && pipe_noop.create(ctx, spv::noop_words, spv::noop_size, 1, 4)) {
                 pipe_noop.bind_buffers({&noop_buf});
                 const int N_DISPATCH = 500;
                 std::vector<double> s_single, s_nobar, s_bar;
@@ -898,8 +948,6 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             ctx.free_buffer(noop_buf);
         }
 
-        if (measured_peak_bw <= 0.0) measured_peak_bw = 30.0;
-
         // (d) LLM/DiT Matrix suite: Prefill GEMM + Decode GEMV
         if (opts.suite_gemm) {
             struct GemmCfg { uint32_t M, N, K; const char* tag; };
@@ -930,12 +978,13 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             ctx.alloc_buffer(c_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, matC);
 
             VkPipe pipe_fp32, pipe_fp16_fb, pipe_fp16_coop;
-            bool has_fp32 = pipe_fp32.create(ctx, spv::gemm_fp32_words, spv::gemm_fp32_size, 3, 12);
+            const bool matrices_ready = matA.buf && matB.buf && matC.buf;
+            bool has_fp32 = matrices_ready && pipe_fp32.create(ctx, spv::gemm_fp32_words, spv::gemm_fp32_size, 3, 12);
             if (has_fp32) pipe_fp32.bind_buffers({&matA, &matB, &matC});
 
             bool use_coop = false;
             // Cooperative matrix shader targets 32-wide subgroups (4 subgroups per 32x32 CTA) on discrete GPUs.
-            if (cap.has_coop_fp16_16x16x16 && cap.info.subgroup_size == 32 &&
+            if (matrices_ready && cap.has_coop_fp16_16x16x16 && cap.info.subgroup_size == 32 &&
                 cap.info.compute_capability == "Discrete") {
                 if (pipe_fp16_coop.create(ctx, spv::gemm_coop_fp16_words, spv::gemm_coop_fp16_size, 3, 12)) {
                     pipe_fp16_coop.bind_buffers({&matA, &matB, &matC});
@@ -943,18 +992,33 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                 }
             }
             bool has_fp16_fb = false;
-            if (!use_coop) {
+            if (matrices_ready && !use_coop && cap.has_16bit_storage && cap.has_float16_int8) {
                 has_fp16_fb = pipe_fp16_fb.create(ctx, spv::gemm_fp16_fallback_words, spv::gemm_fp16_fallback_size, 3, 12);
                 if (has_fp16_fb) pipe_fp16_fb.bind_buffers({&matA, &matB, &matC});
             }
 
             for (const auto& cfg : gemms) {
-                if (cfg.N > maxN || cfg.K > maxK) continue;
-                int n_it = opts.quick ? std::min(iters, 7) : std::min(iters, 15);
+                const bool fits = cfg.N <= maxN && cfg.K <= maxK;
+                if (!fits || !has_fp32) {
+                    record_skip("gemm", std::string("fp32.") + cfg.tag, std::string("GEMM FP32 ") + cfg.tag,
+                                !fits ? "GEMM shape exceeds the device buffer limit" :
+                                matrices_ready ? "Could not create the FP32 GEMM pipeline" : "Could not allocate GEMM buffers",
+                                !fits);
+                }
+                if (!fits || (!use_coop && !has_fp16_fb)) {
+                    const bool unsupported = !cap.has_16bit_storage || !cap.has_float16_int8;
+                    record_skip("gemm", std::string("fp16.") + cfg.tag, std::string("GEMM FP16 ") + cfg.tag,
+                                !fits ? "GEMM shape exceeds the device buffer limit" :
+                                unsupported ? "Device lacks FP16 shader or storage support" :
+                                matrices_ready ? "Could not create the FP16 GEMM pipeline" : "Could not allocate GEMM buffers",
+                                !fits || unsupported);
+                }
+                if (!fits) continue;
+                const int n_it = opts.probe_iters(7, 15);
 
                 if (has_fp32) {
                     std::vector<double> smp;
-                    for (int it = -2; it < n_it; ++it) {
+                    for (int it = -warmup; it < n_it; ++it) {
                         if (it >= 0) flush_l2();
                         double us = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
                             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_fp32.pipe);
@@ -969,7 +1033,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     add_nvml_sample(ts);
                     double flops = 2.0 * cfg.M * cfg.N * cfg.K;
                     double bytes = 4.0 * (static_cast<double>(cfg.M) * cfg.K + static_cast<double>(cfg.K) * cfg.N + static_cast<double>(cfg.M) * cfg.N);
-                    double tf = flops / (ts.median * 1e6);
+                    double tf = ts.median > 0.0 ? flops / (ts.median * 1e6) : 0.0;
                     measured_peak_fp32 = std::max(measured_peak_fp32, tf);
                     BenchmarkEntry e;
                     e.id = dev_prefix + ".gemm.fp32." + cfg.tag;
@@ -989,7 +1053,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                 if (use_coop || has_fp16_fb) {
                     VkPipe& p16 = use_coop ? pipe_fp16_coop : pipe_fp16_fb;
                     std::vector<double> smp;
-                    for (int it = -2; it < n_it; ++it) {
+                    for (int it = -warmup; it < n_it; ++it) {
                         if (it >= 0) flush_l2();
                         double us = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
                             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, p16.pipe);
@@ -1008,7 +1072,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     add_nvml_sample(ts);
                     double flops = 2.0 * cfg.M * cfg.N * cfg.K;
                     double bytes = 2.0 * (static_cast<double>(cfg.M) * cfg.K + static_cast<double>(cfg.K) * cfg.N + static_cast<double>(cfg.M) * cfg.N);
-                    double tf = flops / (ts.median * 1e6);
+                    double tf = ts.median > 0.0 ? flops / (ts.median * 1e6) : 0.0;
                     measured_peak_fp16 = std::max(measured_peak_fp16, tf);
                     BenchmarkEntry e;
                     e.id = dev_prefix + ".gemm.fp16." + cfg.tag;
@@ -1049,7 +1113,8 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                 ctx.alloc_buffer(8ULL * 12288ULL * 4ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, y_buf);
 
                 VkPipe pipe_gemv;
-                if (pipe_gemv.create(ctx, spv::gemv_q_words, spv::gemv_q_size, 4, 16)) {
+                if (w_buf.buf && s_buf.buf && x_buf.buf && y_buf.buf &&
+                    pipe_gemv.create(ctx, spv::gemv_q_words, spv::gemv_q_size, 4, 16)) {
                     pipe_gemv.bind_buffers({&w_buf, &s_buf, &x_buf, &y_buf});
                     uint32_t sgs_per_wg = std::max(1u, 128u / std::max(16u, static_cast<uint32_t>(cap.info.subgroup_size)));
                     std::vector<uint32_t> m_list = opts.quick ? std::vector<uint32_t>{1, 4} : std::vector<uint32_t>{1, 2, 4, 8};
@@ -1057,8 +1122,8 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     for (const auto& g : gemvs) {
                         for (uint32_t M : m_list) {
                             std::vector<double> s_fp16, s_q8, s_q4;
-                            int n_it = opts.quick ? 7 : 15;
-                            for (int it = -2; it < n_it; ++it) {
+                            const int n_it = opts.probe_iters(7, 15);
+                            for (int it = -warmup; it < n_it; ++it) {
                                 struct { uint32_t M, N, K, fmt; } pc{M, g.N, g.K, 0};
                                 uint32_t wg = (g.N + sgs_per_wg - 1u) / sgs_per_wg;
 
@@ -1114,7 +1179,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                                 e.timing = ts;
                                 e.metrics.achieved_bandwidth_gbps = bw;
                                 e.metrics.achieved_tflops = tf;
-                                e.metrics.theoretical_ceiling_pct = 100.0 * bw / std::max(1.0, measured_peak_bw);
+                                if (measured_peak_bw > 0.0) e.metrics.theoretical_ceiling_pct = 100.0 * bw / measured_peak_bw;
                                 e.metrics.arithmetic_intensity_flops_per_byte = flops / bytes;
                                 e.metrics.decode_tok_per_s = tok_s;
                                 e.metrics.bottleneck = BottleneckKind::BandwidthBound;
@@ -1153,7 +1218,8 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             VkPipe pipe_gqa, pipe_gdn;
             bool ok_gqa = pipe_gqa.create(ctx, spv::gqa_decode_words, spv::gqa_decode_size, 4, 16);
             bool ok_gdn = pipe_gdn.create(ctx, spv::gated_deltanet_words, spv::gated_deltanet_size, 3, 16);
-            if (ok_gqa && ok_gdn) {
+            if (ok_gqa && ok_gdn && q_buf.buf && k_buf.buf && v_buf.buf && o_buf.buf &&
+                gdn_s.buf && gdn_qkv.buf && gdn_o.buf) {
                 pipe_gqa.bind_buffers({&q_buf, &k_buf, &v_buf, &o_buf});
                 pipe_gdn.bind_buffers({&gdn_s, &gdn_qkv, &gdn_o});
 
@@ -1161,10 +1227,15 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     ? std::vector<uint32_t>{512, 2048, 8192, 32768, 65536}
                     : std::vector<uint32_t>{512, 1024, 2048, 4096, 8192, 16384, 32768, 65536};
                 for (uint32_t seq : seqs) {
-                    if (seq > max_seq) continue;
+                    if (seq > max_seq) {
+                        const auto label = std::to_string(seq);
+                        record_skip("context", "unavailable." + label, "Context probes at " + label,
+                                    "Context length exceeds the device buffer limit", true);
+                        continue;
+                    }
                     std::vector<double> s_gqa, s_gdn;
-                    int n_it = opts.quick ? 7 : 13;
-                    for (int it = -2; it < n_it; ++it) {
+                    const int n_it = opts.probe_iters(7, 13);
+                    for (int it = -warmup; it < n_it; ++it) {
                         if (it >= 0) flush_l2();
                         double ug = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
                             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_gqa.pipe);

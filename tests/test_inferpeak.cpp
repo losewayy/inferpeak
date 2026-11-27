@@ -36,6 +36,38 @@ void test_timing_stats_and_bootstrap() {
     CHECK(std::abs(ts1.bootstrap_ci.high - ts2.bootstrap_ci.high) < 1e-9);
 }
 
+void test_report_requires_valid_measurements() {
+    inferpeak::RunReport report;
+    auto failed = [] (const auto& run) {
+        const auto json = inferpeak::render_bench_report_v1_json(run);
+        return json.find("\"overall_status\": \"fail\"") != std::string::npos &&
+               json.find("\"passed\": 0") != std::string::npos;
+    };
+    CHECK(failed(report));
+    inferpeak::BenchmarkEntry entry;
+    entry.timing = inferpeak::compute_timing_stats({}, "us");
+    CHECK(entry.timing->samples_count == 0);
+    report.benchmarks.push_back(entry);
+    CHECK(failed(report));
+    report.benchmarks.front().timing = inferpeak::compute_timing_stats({1.0, -1.0, 2.0}, "us");
+    CHECK(failed(report));
+    report.benchmarks.front().timing = inferpeak::compute_timing_stats({1.0, 2.0}, "us");
+    CHECK(inferpeak::render_bench_report_v1_json(report).find("\"overall_status\": \"pass\"") != std::string::npos);
+    inferpeak::BenchmarkEntry capped;
+    capped.status = "skip";
+    capped.notes = "Reduced to a smaller transfer size";
+    capped.expected_skip = true;
+    capped.skip_reason = "memory_budget";
+    report.benchmarks.push_back(capped);
+    auto json = inferpeak::render_bench_report_v1_json(report);
+    CHECK(json.find("\"overall_status\": \"partial\"") != std::string::npos);
+    CHECK(json.find("\"skip_reason\": \"memory_budget\"") != std::string::npos);
+    report.benchmarks.back().expected_skip = false;
+    json = inferpeak::render_bench_report_v1_json(report);
+    CHECK(json.find("\"overall_status\": \"fail\"") != std::string::npos);
+    CHECK(json.find("\"failed\": 1") != std::string::npos);
+}
+
 void test_transfer_regression() {
     std::vector<std::pair<uint64_t, double>> pts = {
         {4096ULL, 5.0 + 4096.0 / 25000.0},
@@ -467,6 +499,7 @@ void test_sparse_moe_estimate() {
 
 int main() try {
     test_timing_stats_and_bootstrap();
+    test_report_requires_valid_measurements();
     test_transfer_regression();
     test_bottleneck_classification();
     test_device_profile_peaks();

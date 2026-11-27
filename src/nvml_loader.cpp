@@ -1,5 +1,6 @@
 #include "inferpeak/common.hpp"
 
+#include <cctype>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -13,7 +14,7 @@ using nvmlDevice_t = void*;
 struct NvmlApi {
     nvmlReturn_t (*init_v2)() = nullptr;
     nvmlReturn_t (*shutdown)() = nullptr;
-    nvmlReturn_t (*device_get_handle_by_index_v2)(unsigned int, nvmlDevice_t*) = nullptr;
+    nvmlReturn_t (*device_get_handle_by_pci_bus_id_v2)(const char*, nvmlDevice_t*) = nullptr;
     nvmlReturn_t (*device_get_name)(nvmlDevice_t, char*, unsigned int) = nullptr;
     nvmlReturn_t (*system_get_driver_version)(char*, unsigned int) = nullptr;
     nvmlReturn_t (*device_get_temperature)(nvmlDevice_t, int, unsigned int*) = nullptr;
@@ -25,8 +26,9 @@ NvmlApi g_nvml;
 
 } // namespace
 
-NvmlSession::NvmlSession() {
+NvmlSession::NvmlSession(const std::string& pci_bus_id) : pci_bus_id_(pci_bus_id) {
 #ifdef _WIN32
+    if (pci_bus_id.empty()) return;
     HMODULE mod = LoadLibraryA("nvml.dll");
     if (!mod) {
         mod = LoadLibraryA("C:\\Windows\\System32\\nvml.dll");
@@ -35,8 +37,8 @@ NvmlSession::NvmlSession() {
 
     g_nvml.init_v2 = reinterpret_cast<decltype(g_nvml.init_v2)>(GetProcAddress(mod, "nvmlInit_v2"));
     g_nvml.shutdown = reinterpret_cast<decltype(g_nvml.shutdown)>(GetProcAddress(mod, "nvmlShutdown"));
-    g_nvml.device_get_handle_by_index_v2 = reinterpret_cast<decltype(g_nvml.device_get_handle_by_index_v2)>(
-        GetProcAddress(mod, "nvmlDeviceGetHandleByIndex_v2"));
+    g_nvml.device_get_handle_by_pci_bus_id_v2 = reinterpret_cast<decltype(g_nvml.device_get_handle_by_pci_bus_id_v2)>(
+        GetProcAddress(mod, "nvmlDeviceGetHandleByPciBusId_v2"));
     g_nvml.device_get_name = reinterpret_cast<decltype(g_nvml.device_get_name)>(
         GetProcAddress(mod, "nvmlDeviceGetName"));
     g_nvml.system_get_driver_version = reinterpret_cast<decltype(g_nvml.system_get_driver_version)>(
@@ -48,7 +50,7 @@ NvmlSession::NvmlSession() {
     g_nvml.device_get_power_usage = reinterpret_cast<decltype(g_nvml.device_get_power_usage)>(
         GetProcAddress(mod, "nvmlDeviceGetPowerUsage"));
 
-    if (!g_nvml.init_v2 || !g_nvml.device_get_handle_by_index_v2) {
+    if (!g_nvml.init_v2 || !g_nvml.device_get_handle_by_pci_bus_id_v2) {
         FreeLibrary(mod);
         return;
     }
@@ -59,7 +61,7 @@ NvmlSession::NvmlSession() {
     }
 
     nvmlDevice_t dev = nullptr;
-    if (g_nvml.device_get_handle_by_index_v2(0, &dev) != 0 || !dev) {
+    if (g_nvml.device_get_handle_by_pci_bus_id_v2(pci_bus_id.c_str(), &dev) != 0 || !dev) {
         if (g_nvml.shutdown) g_nvml.shutdown();
         FreeLibrary(mod);
         return;
@@ -78,6 +80,18 @@ NvmlSession::NvmlSession() {
         driver_version_ = drv;
     }
 #endif
+}
+
+bool NvmlSession::matches_pci_bus_id(std::string_view pci_bus_id) const {
+    if (!available_ || pci_bus_id.empty()) return false;
+    auto trim_pci_domain = [](std::string_view id) {
+        while (id.size() > 1 && id[0] == '0' && id[1] != ':') id.remove_prefix(1);
+        return id;
+    };
+    const auto selected = trim_pci_domain(pci_bus_id_);
+    const auto candidate = trim_pci_domain(pci_bus_id);
+    return std::equal(selected.begin(), selected.end(), candidate.begin(), candidate.end(),
+                      [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
 }
 
 NvmlSession::~NvmlSession() {

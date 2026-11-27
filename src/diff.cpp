@@ -364,6 +364,7 @@ bool load_bench_report_v1_json(const std::string& json_text, RunReport& out, std
             for (const auto& dv : std::get<JsonArray>(devs->data)) {
                 DeviceInfo d;
                 if (auto* v = dv.get("index")) d.index = static_cast<int>(v->num(0));
+                if (auto* v = dv.get("device_uuid")) d.device_uuid = v->str();
                 if (auto* v = dv.get("name")) d.name = v->str();
                 if (auto* v = dv.get("backend")) d.backend = parse_backend(v->str());
                 if (auto* v = dv.get("vendor")) d.vendor = v->str();
@@ -393,6 +394,8 @@ bool load_bench_report_v1_json(const std::string& json_text, RunReport& out, std
             if (auto* v = bv.get("dtype")) e.dtype = v->str();
             if (auto* v = bv.get("status")) e.status = v->str("pass");
             if (auto* v = bv.get("notes")) e.notes = v->str();
+            if (auto* v = bv.get("expected_skip")) e.expected_skip = v->boolean();
+            if (auto* v = bv.get("skip_reason")) e.skip_reason = v->str();
             if (auto* sh = bv.get("shape"); sh && sh->is_obj()) {
                 for (const auto& [sk, sv2] : std::get<JsonObject>(sh->data)) {
                     if (sv2.is_num()) e.shape[sk] = static_cast<int64_t>(sv2.num());
@@ -486,6 +489,8 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
     }
     p.backend = parse_backend(backend);
     if (!read("generated_at", p.generated_at) || !read("device_name", p.device_name) ||
+        !read("device_index", p.device_index, false) ||
+        !read("device_uuid", p.device_uuid, false) ||
         !read("compute_capability", p.compute_capability) || !read("sm_count", p.sm_count) ||
         !read("vram_total_mb", p.vram_total_mb) || !read("measured_hbm_bw_gbps", p.measured_hbm_bw_gbps) ||
         !read("measured_l2_bw_gbps", p.measured_l2_bw_gbps) || !read("empirical_l1_kb", p.empirical_l1_kb, false) ||

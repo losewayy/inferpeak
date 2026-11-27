@@ -38,12 +38,9 @@ TimingStats compute_timing_stats(
     uint64_t seed) {
     TimingStats ts;
     ts.unit = unit;
-    if (samples_us.empty()) {
-        samples_us.push_back(0.0);
-    }
-    for (double& v : samples_us) {
-        if (!std::isfinite(v) || v < 0.0) v = 0.0;
-    }
+    if (samples_us.empty() || std::any_of(samples_us.begin(), samples_us.end(), [](double value) {
+        return !std::isfinite(value) || value < 0.0;
+    })) return ts;
 
     std::vector<double> sorted = samples_us;
     std::sort(sorted.begin(), sorted.end());

@@ -7,6 +7,9 @@
 
 namespace inferpeak {
 
+bool has_valid_measurement(const BenchmarkEntry& entry);
+bool is_expected_skip(const BenchmarkEntry& entry);
+
 struct GgufMeta;
 struct ModelEstimate;
 

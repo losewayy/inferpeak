@@ -26,6 +26,7 @@ void print_help() {
               << "Options:\n"
               << "  --backend <all|cuda|vulkan|cpu>   Select backend(s) (default: all)\n"
               << "  --cuda-only                       Select only the CUDA backend\n"
+              << "  --device <index>                  Select a CUDA device (Vulkan index with --backend vulkan)\n"
               << "  --vulkan-device <all|index>       Select Vulkan physical device index (default: all)\n"
               << "  --suite <all|transfer|cache|launch|gemm|context|llm>\n"
               << "                                    Select diagnostic suite (default: all)\n"
@@ -33,7 +34,7 @@ void print_help() {
               << "  --iters <N>                       Measured iterations (default: 25)\n"
               << "  --warmup <N>                      Warmup iterations (default: 5)\n"
               << "  --json <path>                     Export bench_report.v1.json\n"
-              << "  --export-profile <path>           Export device_profile.v1 for the first benchmarked device\n"
+              << "  --export-profile <path>           Export device_profile.v1 for the selected benchmarked device\n"
               << "  --profile <path>                  Probe a CUDA or CPU profile without running the benchmark suites\n"
               << "  --md <path>                       Export Markdown report\n"
               << "  --html <path>                     Export self-contained interactive HTML report\n"
@@ -50,6 +51,14 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
         cmd += (i == 0 ? "inferpeak" : argv[i]);
     }
     opts.command_line = cmd;
+    bool explicit_warmup = false;
+    auto parse_int = [](std::string_view value, int minimum, const char* flag, int& result) {
+        const auto end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, result);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && result >= minimum) return true;
+        std::cerr << flag << " requires an integer >= " << minimum << "\n";
+        return false;
+    };
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -68,8 +77,6 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
             opts.list_devices = true;
         } else if (arg == "--quick") {
             opts.quick = true;
-            opts.warmup_iters = 3;
-            opts.measured_iters = 11;
         } else if (arg == "--cuda-only") {
             opts.run_cuda = true;
             opts.run_vulkan = opts.run_cpu = false;
@@ -84,11 +91,15 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
                 std::cerr << "Invalid --backend: " << s << "\n";
                 return false;
             }
+        } else if (arg == "--device") {
+            const char* v = need_val("--device");
+            if (!v || !parse_int(v, 0, "--device", opts.device_index)) return false;
         } else if (arg == "--vulkan-device") {
             const char* v = need_val("--vulkan-device");
             if (!v) return false;
             std::string s = v;
-            opts.vulkan_device_filter = (s == "all") ? -1 : std::stoi(s);
+            if (s == "all") opts.vulkan_device_filter = -1;
+            else if (!parse_int(v, 0, "--vulkan-device", opts.vulkan_device_filter)) return false;
         } else if (arg == "--suite") {
             const char* v = need_val("--suite");
             if (!v) return false;
@@ -106,12 +117,12 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
             }
         } else if (arg == "--iters") {
             const char* v = need_val("--iters");
-            if (!v) return false;
-            opts.measured_iters = std::max(1, std::stoi(v));
+            if (!v || !parse_int(v, 1, "--iters", opts.measured_iters)) return false;
+            opts.explicit_iters = true;
         } else if (arg == "--warmup") {
             const char* v = need_val("--warmup");
-            if (!v) return false;
-            opts.warmup_iters = std::max(0, std::stoi(v));
+            if (!v || !parse_int(v, 0, "--warmup", opts.warmup_iters)) return false;
+            explicit_warmup = true;
         } else if (arg == "--json") {
             const char* v = need_val("--json");
             if (!v) return false;
@@ -146,6 +157,21 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
             std::cerr << "Unknown argument: " << arg << "\n";
             return false;
         }
+    }
+    if (opts.quick) {
+        if (!opts.explicit_iters) opts.measured_iters = 11;
+        if (!explicit_warmup) opts.warmup_iters = 3;
+    }
+    if (opts.device_index >= 0 && !opts.run_cuda && opts.run_vulkan) {
+        if (opts.vulkan_device_filter >= 0 && opts.vulkan_device_filter != opts.device_index) {
+            std::cerr << "--device and --vulkan-device select different devices\n";
+            return false;
+        }
+        opts.vulkan_device_filter = opts.device_index;
+    }
+    if (opts.device_index > 0 && !opts.run_cuda && !opts.run_vulkan) {
+        std::cerr << "The CPU backend only has device 0\n";
+        return false;
     }
     return true;
 }
@@ -228,12 +254,19 @@ int run_profile_probe(const inferpeak::RunOptions& opts) {
 #ifdef INFERPEAK_HAS_CUDA
     if (opts.run_cuda) {
         const auto devices = discover_cuda_devices();
-        if (!devices.empty()) profile = probe_cuda_profile(devices.front(), host);
+        const auto device = std::find_if(devices.begin(), devices.end(), [&](const auto& dev) {
+            return opts.device_index < 0 || dev.index == opts.device_index;
+        });
+        if (device != devices.end()) profile = probe_cuda_profile(*device, host);
     }
 #endif
-    if (profile.measured_hbm_bw_gbps <= 0.0 && opts.run_cpu) profile = probe_cpu_profile(host);
+    if (profile.measured_hbm_bw_gbps <= 0.0 && opts.run_cpu && (opts.device_index < 0 || !opts.run_cuda)) {
+        profile = probe_cpu_profile(host);
+    }
     if (profile.measured_hbm_bw_gbps <= 0.0) {
-        std::cerr << "No CUDA or CPU device available for profile probe\n";
+        std::cerr << "No CUDA or CPU profile measurement available";
+        if (opts.device_index >= 0) std::cerr << " for device " << opts.device_index;
+        std::cerr << "\n";
         return 2;
     }
     if (!write_text_file(opts.out_probe_profile, render_device_profile_v1_json(profile))) {
@@ -247,6 +280,8 @@ int run_profile_probe(const inferpeak::RunOptions& opts) {
 } // namespace
 
 int main(int argc, char** argv) {
+    using inferpeak::BackendKind;
+    using inferpeak::SuiteKind;
     if (argc > 1 && std::string_view(argv[1]) == "estimate") return run_estimate(argc, argv);
     inferpeak::RunOptions opts;
     if (!parse_args(argc, argv, opts)) {
@@ -301,22 +336,12 @@ int main(int argc, char** argv) {
     report.command_line = opts.command_line;
     report.host = inferpeak::probe_host_info();
 
-    inferpeak::NvmlSession nvml;
-    inferpeak::ClockTempSample nvml_start;
-    if (nvml.is_available()) {
-        report.nvml.available = true;
-        report.nvml.gpu_name = nvml.gpu_name();
-        report.nvml.driver_version = nvml.driver_version();
-        nvml_start = nvml.sample(0.0);
-        report.nvml.temp_c_start = nvml_start.temp_c;
-        report.nvml.sm_clock_mhz_start = nvml_start.sm_clock_mhz;
-        report.nvml.mem_clock_mhz_start = nvml_start.mem_clock_mhz;
-    }
-
     if (opts.run_cuda) {
 #ifdef INFERPEAK_HAS_CUDA
         auto devs = inferpeak::discover_cuda_devices();
-        report.devices.insert(report.devices.end(), devs.begin(), devs.end());
+        for (const auto& d : devs) {
+            if (opts.device_index < 0 || d.index == opts.device_index) report.devices.push_back(d);
+        }
 #endif
     }
     if (opts.run_vulkan) {
@@ -337,6 +362,23 @@ int main(int argc, char** argv) {
     if (opts.list_devices) {
         inferpeak::print_terminal_report(report, std::cout);
         return 0;
+    }
+
+    const auto nvml_device = std::find_if(report.devices.begin(), report.devices.end(), [&](const auto& d) {
+        // CUDA and Vulkan ordinals can differ, even for the same physical GPU.
+        if (opts.device_index >= 0 && opts.run_cuda && d.backend != BackendKind::Cuda) return false;
+        return d.vendor == "NVIDIA" && !d.pci_bus_id.empty();
+    });
+    inferpeak::NvmlSession nvml(nvml_device != report.devices.end() ? nvml_device->pci_bus_id : "");
+    inferpeak::ClockTempSample nvml_start;
+    if (nvml.is_available()) {
+        report.nvml.available = true;
+        report.nvml.gpu_name = nvml.gpu_name();
+        report.nvml.driver_version = nvml.driver_version();
+        nvml_start = nvml.sample(0.0);
+        report.nvml.temp_c_start = nvml_start.temp_c;
+        report.nvml.sm_clock_mhz_start = nvml_start.sm_clock_mhz;
+        report.nvml.mem_clock_mhz_start = nvml_start.mem_clock_mhz;
     }
 
     uint64_t max_l2 = 0;
@@ -372,6 +414,77 @@ int main(int argc, char** argv) {
         inferpeak::run_cpu_benchmarks(opts, report.host, report);
     }
     report.methodology.timer_backend = (backends_used > 1) ? "hybrid" : single_timer;
+
+    auto record_missing = [&](BackendKind backend, int index, const char* suite, const char* reason,
+                              bool expected_skip, bool failed = false) {
+        inferpeak::BenchmarkEntry entry;
+        entry.id = std::string(inferpeak::to_string(backend)) + std::to_string(index) + "." + suite + ".unavailable";
+        entry.suite = suite;
+        entry.name = std::string(suite) + " probes unavailable";
+        entry.backend = backend;
+        entry.device_index = index;
+        entry.status = failed || !expected_skip ? "fail" : "skip";
+        entry.notes = reason;
+        entry.expected_skip = expected_skip;
+        report.benchmarks.push_back(std::move(entry));
+    };
+    const bool multiple_backends = opts.run_cuda + opts.run_vulkan + opts.run_cpu > 1;
+    const auto check_backend = [&](bool enabled, BackendKind backend, int selected_index) {
+        if (!enabled) return;
+        bool found_device = false;
+        for (const auto& d : report.devices) {
+            if (d.backend != backend) continue;
+            found_device = true;
+            const auto check_suite = [&](bool requested, SuiteKind suite) {
+                if (!requested) return;
+                const auto name = inferpeak::to_string(suite);
+                const bool recorded = std::any_of(report.benchmarks.begin(), report.benchmarks.end(), [&](const auto& e) {
+                    return e.backend == backend && e.device_index == d.index && (e.suite == name || e.suite == "setup");
+                });
+                if (recorded) return;
+                const bool unsupported = suite == SuiteKind::Llm && backend != BackendKind::Cuda;
+                record_missing(backend, d.index, name,
+                               unsupported ? "LLM probes require the CUDA backend" : "No probe could run on this device",
+                               unsupported);
+            };
+            check_suite(opts.suite_transfer, SuiteKind::Transfer);
+            check_suite(opts.suite_cache, SuiteKind::Cache);
+            check_suite(opts.suite_launch, SuiteKind::Launch);
+            check_suite(opts.suite_gemm, SuiteKind::Gemm);
+            check_suite(opts.suite_gemm, SuiteKind::Gemv);
+            check_suite(opts.suite_context, SuiteKind::Context);
+            check_suite(opts.suite_llm, SuiteKind::Llm);
+        }
+        if (!found_device) {
+            record_missing(backend, std::max(0, selected_index), "setup",
+                           selected_index >= 0 ? "Requested device is unavailable" : "No device available for this backend",
+                           selected_index < 0 && multiple_backends, selected_index >= 0);
+        }
+    };
+    check_backend(opts.run_cuda, BackendKind::Cuda, opts.device_index);
+    check_backend(opts.run_vulkan, BackendKind::Vulkan, opts.vulkan_device_filter);
+    check_backend(opts.run_cpu, BackendKind::Cpu, -1);
+
+    for (auto& entry : report.benchmarks) {
+        if (entry.status == "pass" && !inferpeak::has_valid_measurement(entry)) {
+            entry.status = "fail";
+            entry.notes = "Probe did not produce valid timing samples";
+            entry.timing.reset();
+            entry.metrics = {};
+        } else if (entry.status == "skip" && !inferpeak::is_expected_skip(entry)) {
+            entry.status = "fail";
+        }
+    }
+    const auto measured_device = [&](const inferpeak::DeviceInfo& device) {
+        return std::any_of(report.benchmarks.begin(), report.benchmarks.end(), [&](const auto& entry) {
+            return entry.backend == device.backend && entry.device_index == device.index &&
+                   inferpeak::has_valid_measurement(entry);
+        });
+    };
+    const bool has_measurements = std::any_of(report.benchmarks.begin(), report.benchmarks.end(),
+                                              inferpeak::has_valid_measurement);
+    const bool has_failures = std::any_of(report.benchmarks.begin(), report.benchmarks.end(),
+                                         [](const auto& entry) { return entry.status == "fail"; });
 
     if (nvml.is_available()) {
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -415,9 +528,16 @@ int main(int argc, char** argv) {
         }
         std::cout << "Wrote HTML report: " << opts.out_html << "\n";
     }
-    if (!opts.out_profile.empty()) {
+    if (!has_measurements) {
+        std::cerr << "No valid benchmark measurements were produced\n";
+        return 2;
+    }
+    if (!opts.out_profile.empty() && !has_failures) {
+        const auto selected_backend = opts.run_cuda ? BackendKind::Cuda :
+                                      opts.run_vulkan ? BackendKind::Vulkan : BackendKind::Cpu;
         const auto device = std::find_if(report.devices.begin(), report.devices.end(), [&](const auto& dev) {
-            return std::any_of(report.rooflines.begin(), report.rooflines.end(), [&](const auto& roof) {
+            if (opts.device_index >= 0 && (dev.backend != selected_backend || dev.index != opts.device_index)) return false;
+            return measured_device(dev) && std::any_of(report.rooflines.begin(), report.rooflines.end(), [&](const auto& roof) {
                 return roof.backend == dev.backend && roof.device_index == dev.index;
             });
         });
@@ -436,5 +556,5 @@ int main(int argc, char** argv) {
         }
         std::cout << "Wrote device profile for " << profile.device_name << " to " << opts.out_profile << "\n";
     }
-    return 0;
+    return has_failures ? 2 : 0;
 }
