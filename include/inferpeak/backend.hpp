@@ -17,6 +17,7 @@ void probe_pcie_ceilings(const DeviceInfo& device, DeviceProfile& profile);
 #ifdef INFERPEAK_HAS_VULKAN
 std::vector<DeviceInfo> discover_vulkan_devices();
 void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunReport& report);
+DeviceProfile probe_vulkan_profile(int device_index, const HostInfo& host);
 #endif
 
 std::vector<DeviceInfo> discover_cpu_devices(const HostInfo& host);

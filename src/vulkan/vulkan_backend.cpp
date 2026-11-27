@@ -1,4 +1,5 @@
 #include "inferpeak/backend.hpp"
+#include "inferpeak/report.hpp"
 #include "inferpeak/stats.hpp"
 #include "embedded_shaders.hpp"
 
@@ -6,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -16,6 +18,12 @@ namespace inferpeak {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+constexpr uint64_t kMiB = 1024 * 1024;
+constexpr uint32_t kCoopWorkgroupSize = 128;
+
+struct CoopTile {
+    uint32_t m = 0, n = 0, k = 0;
+};
 
 std::string vendor_name_from_id(uint32_t id) {
     switch (id) {
@@ -53,16 +61,18 @@ uint16_t fp32_to_fp16_u16(float v) {
 struct VkPhysicalCapability {
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     DeviceInfo info;
-    uint32_t compute_queue_family = 0;
-    uint32_t transfer_queue_family = 0;
+    uint32_t compute_queue_family = UINT32_MAX;
+    uint32_t timestamp_valid_bits = 0;
     float timestamp_period_ns = 1.0f;
     uint64_t max_storage_buffer_range = 128ULL * 1024 * 1024;
     uint64_t device_local_bytes = 0;
     bool has_coop_matrix_ext = false;
-    bool has_coop_fp16_16x16x16 = false;
+    CoopTile coop_fp16;
+    CoopTile coop_int8;
     bool has_16bit_storage = false;
     bool has_8bit_storage = false;
-    bool has_float16_int8 = false;
+    bool has_shader_float16 = false;
+    bool has_shader_int8 = false;
     bool has_subgroup_arith = false;
     bool has_vulkan_memory_model = false;
     bool has_vulkan_memory_model_dev_scope = false;
@@ -156,8 +166,8 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
         cap.has_coop_matrix_ext = has_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
         cap.has_16bit_storage = has_ext(VK_KHR_16BIT_STORAGE_EXTENSION_NAME) || (p.apiVersion >= VK_API_VERSION_1_1);
         cap.has_8bit_storage = has_ext(VK_KHR_8BIT_STORAGE_EXTENSION_NAME) || (p.apiVersion >= VK_API_VERSION_1_2);
-        cap.has_float16_int8 = has_ext(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) || (p.apiVersion >= VK_API_VERSION_1_2);
-        cap.has_subgroup_arith = (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+        const bool has_compute_subgroup = sg_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT;
+        cap.has_subgroup_arith = has_compute_subgroup && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
 
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_feat{};
         coop_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
@@ -174,12 +184,18 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
 
         cap.has_16bit_storage = cap.has_16bit_storage && f16s_feat.storageBuffer16BitAccess;
         cap.has_8bit_storage = cap.has_8bit_storage && vk12_feat.storageBuffer8BitAccess;
-        cap.has_float16_int8 = cap.has_float16_int8 && vk12_feat.shaderFloat16;
+        cap.has_shader_float16 = vk12_feat.shaderFloat16;
+        cap.has_shader_int8 = vk12_feat.shaderInt8;
         cap.has_vulkan_memory_model = (vk12_feat.vulkanMemoryModel == VK_TRUE);
         cap.has_vulkan_memory_model_dev_scope = (vk12_feat.vulkanMemoryModelDeviceScope == VK_TRUE);
 
+        // The Radeon 610M proprietary driver advertises cooperative matrices but crashes at pipeline creation.
+        const bool broken_coop = drv_props.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && p.deviceID == 0x164e;
         std::string coop_summary;
-        if (cap.has_coop_matrix_ext && coop_feat.cooperativeMatrix && pfn_coop_props) {
+        if (coop_feat.cooperativeMatrix && broken_coop) coop_summary = "Disabled due to a driver crash";
+        if (coop_feat.cooperativeMatrix && !broken_coop && pfn_coop_props && cap.has_vulkan_memory_model && has_compute_subgroup &&
+            (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) && sg_props.subgroupSize > 0 &&
+            kCoopWorkgroupSize % sg_props.subgroupSize == 0) {
             uint32_t cm_count = 0;
             if (pfn_coop_props(pd, &cm_count, nullptr) == VK_SUCCESS && cm_count > 0) {
                 std::vector<VkCooperativeMatrixPropertiesKHR> cms(cm_count);
@@ -188,13 +204,17 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
                     std::ostringstream oss;
                     int shown = 0;
                     for (const auto& c : cms) {
-                        if (c.MSize == 16 && c.NSize == 16 && c.KSize == 16 &&
-                            c.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                            c.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                            (c.CType == VK_COMPONENT_TYPE_FLOAT16_KHR || c.CType == VK_COMPONENT_TYPE_FLOAT32_KHR) &&
-                            c.scope == VK_SCOPE_SUBGROUP_KHR) {
-                            if (c.ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR) {
-                                cap.has_coop_fp16_16x16x16 = true;
+                        // The benchmark dimensions are multiples of 128, so every tile must fit without padding.
+                        if (c.scope == VK_SCOPE_SUBGROUP_KHR && !c.saturatingAccumulation && c.AType == c.BType &&
+                            c.CType == c.ResultType && c.MSize && c.NSize && c.KSize &&
+                            128 % c.MSize == 0 && 128 % c.NSize == 0 && 128 % c.KSize == 0) {
+                            CoopTile* tile = nullptr;
+                            if (c.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && c.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                cap.has_16bit_storage && cap.has_shader_float16) tile = &cap.coop_fp16;
+                            if (c.AType == VK_COMPONENT_TYPE_SINT8_KHR && c.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                                cap.has_8bit_storage && cap.has_shader_int8) tile = &cap.coop_int8;
+                            if (tile && c.MSize * c.NSize * c.KSize > tile->m * tile->n * tile->k) {
+                                *tile = {c.MSize, c.NSize, c.KSize};
                             }
                         }
                         if (shown < 3) {
@@ -232,20 +252,14 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, nullptr);
         std::vector<VkQueueFamilyProperties> qfs(qf_count);
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs.data());
-        bool found_compute = false;
-        bool found_transfer = false;
         for (uint32_t q = 0; q < qf_count; ++q) {
-            if ((qfs[q].queueFlags & VK_QUEUE_COMPUTE_BIT) && !found_compute) {
+            if (qfs[q].queueCount > 0 && (qfs[q].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
                 cap.compute_queue_family = q;
-                found_compute = true;
-                cap.info.timestamp_supported = (qfs[q].timestampValidBits > 0) && (p.limits.timestampPeriod > 0.0f);
-            }
-            if ((qfs[q].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qfs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
-                cap.transfer_queue_family = q;
-                found_transfer = true;
+                cap.timestamp_valid_bits = qfs[q].timestampValidBits;
+                break;
             }
         }
-        if (!found_transfer) cap.transfer_queue_family = cap.compute_queue_family;
+        cap.info.timestamp_supported = cap.timestamp_valid_bits > 0 && p.limits.timestampPeriod > 0.0f;
 
         cap.info.index = static_cast<int>(idx);
         cap.info.name = p.deviceName;
@@ -257,7 +271,7 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
         cap.info.vram_total_mb = static_cast<double>(dev_local) / (1024.0 * 1024.0);
         cap.info.l2_cache_bytes = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? (32ULL * 1024 * 1024) : (4ULL * 1024 * 1024);
         cap.info.subgroup_size = static_cast<int>(sg_props.subgroupSize);
-        cap.info.cooperative_matrix = cap.has_coop_matrix_ext && coop_feat.cooperativeMatrix;
+        cap.info.cooperative_matrix = cap.coop_fp16.m || cap.coop_int8.m;
         cap.info.fp16_storage = cap.has_16bit_storage;
         cap.info.int8_storage = cap.has_8bit_storage;
         cap.info.rebar_host_visible_vram = rebar;
@@ -295,6 +309,7 @@ public:
     }
 
     bool init(const VkPhysicalCapability& c) {
+        if (c.compute_queue_family == UINT32_MAX) return false;
         cap = c;
         vkGetPhysicalDeviceMemoryProperties(c.phys, &mem_props);
 
@@ -306,19 +321,21 @@ public:
         qci.pQueuePriorities = &prio;
 
         std::vector<const char*> exts;
-        if (c.has_coop_matrix_ext) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        const bool use_coop = c.info.cooperative_matrix;
+        if (use_coop) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
 
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_feat{};
         coop_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
-        coop_feat.cooperativeMatrix = c.has_coop_fp16_16x16x16 ? VK_TRUE : VK_FALSE;
+        coop_feat.cooperativeMatrix = use_coop ? VK_TRUE : VK_FALSE;
 
         VkPhysicalDeviceVulkan12Features vk12{};
         vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         vk12.storageBuffer8BitAccess = c.has_8bit_storage ? VK_TRUE : VK_FALSE;
-        vk12.shaderFloat16 = c.has_float16_int8 ? VK_TRUE : VK_FALSE;
+        vk12.shaderFloat16 = c.has_shader_float16 ? VK_TRUE : VK_FALSE;
+        vk12.shaderInt8 = c.has_shader_int8 ? VK_TRUE : VK_FALSE;
         vk12.vulkanMemoryModel = c.has_vulkan_memory_model ? VK_TRUE : VK_FALSE;
         vk12.vulkanMemoryModelDeviceScope = c.has_vulkan_memory_model_dev_scope ? VK_TRUE : VK_FALSE;
-        vk12.pNext = c.has_coop_matrix_ext ? &coop_feat : nullptr;
+        vk12.pNext = use_coop ? &coop_feat : nullptr;
 
         VkPhysicalDevice16BitStorageFeatures f16s{};
         f16s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
@@ -341,7 +358,9 @@ public:
             if (vkCreateDevice(c.phys, &dci, nullptr, &dev) != VK_SUCCESS) {
                 return false;
             }
-            cap.has_coop_fp16_16x16x16 = false;
+            cap.coop_fp16 = {};
+            cap.coop_int8 = {};
+            cap.info.cooperative_matrix = false;
         }
         vkGetDeviceQueue(dev, c.compute_queue_family, 0, &queue);
 
@@ -370,23 +389,19 @@ public:
         return true;
     }
 
-    uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags req, VkMemoryPropertyFlags avoid = 0) const {
+    uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags req, VkMemoryPropertyFlags forbid) const {
         for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
             if ((type_bits & (1u << i)) &&
                 ((mem_props.memoryTypes[i].propertyFlags & req) == req) &&
-                ((mem_props.memoryTypes[i].propertyFlags & avoid) == 0)) {
-                return i;
-            }
-        }
-        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-            if ((type_bits & (1u << i)) && ((mem_props.memoryTypes[i].propertyFlags & req) == req)) {
+                ((mem_props.memoryTypes[i].propertyFlags & forbid) == 0)) {
                 return i;
             }
         }
         return UINT32_MAX;
     }
 
-    bool alloc_buffer(uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags mem_flags, VkBuf& out, bool map = false) {
+    bool alloc_buffer(uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags mem_flags,
+                      VkBuf& out, bool map = false, VkMemoryPropertyFlags forbid = 0) {
         out = {};
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -397,7 +412,7 @@ public:
 
         VkMemoryRequirements mr{};
         vkGetBufferMemoryRequirements(dev, out.buf, &mr);
-        uint32_t mt = find_mem_type(mr.memoryTypeBits, mem_flags);
+        uint32_t mt = find_mem_type(mr.memoryTypeBits, mem_flags, forbid);
         if (mt == UINT32_MAX) {
             vkDestroyBuffer(dev, out.buf, nullptr);
             out.buf = VK_NULL_HANDLE;
@@ -412,13 +427,12 @@ public:
             out.buf = VK_NULL_HANDLE;
             return false;
         }
-        vkBindBufferMemory(dev, out.buf, out.mem, 0);
-        out.size = size;
-        if (map) {
-            if (vkMapMemory(dev, out.mem, 0, VK_WHOLE_SIZE, 0, &out.mapped) != VK_SUCCESS) {
-                out.mapped = nullptr;
-            }
+        if (vkBindBufferMemory(dev, out.buf, out.mem, 0) != VK_SUCCESS ||
+            (map && vkMapMemory(dev, out.mem, 0, VK_WHOLE_SIZE, 0, &out.mapped) != VK_SUCCESS)) {
+            free_buffer(out);
+            return false;
         }
+        out.size = size;
         return true;
     }
 
@@ -452,7 +466,8 @@ struct VkPipe {
         dev = VK_NULL_HANDLE;
     }
 
-    bool create(VkContext& ctx, const uint32_t* words, size_t size_bytes, uint32_t num_buffers, uint32_t push_bytes) {
+    bool create(VkContext& ctx, const uint32_t* words, size_t size_bytes, uint32_t num_buffers, uint32_t push_bytes,
+                const VkSpecializationInfo* specialization = nullptr) {
         dev = ctx.dev;
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -490,6 +505,7 @@ struct VkPipe {
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
+        cpci.stage.pSpecializationInfo = specialization;
         cpci.layout = layout;
         if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe) != VK_SUCCESS) {
             destroy();
@@ -537,6 +553,8 @@ double submit_and_time_us(VkContext& ctx, VkCommandBuffer cmd, VkFence fence, Re
     if (use_ts) {
         vkCmdResetQueryPool(cmd, ctx.query_pool, 0, 2);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ctx.query_pool, 0);
+    }
+    if (prefer_timestamp) {
         VkMemoryBarrier mb_start{
             VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
             VK_ACCESS_MEMORY_WRITE_BIT,
@@ -574,8 +592,11 @@ double submit_and_time_us(VkContext& ctx, VkCommandBuffer cmd, VkFence fence, Re
         uint64_t ts[2] = {};
         if (vkGetQueryPoolResults(ctx.dev, ctx.query_pool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            if (ts[1] > ts[0]) {
-                double gpu_us = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx.cap.timestamp_period_ns) * 1e-3;
+            const uint32_t bits = ctx.cap.timestamp_valid_bits;
+            const uint64_t mask = bits == 64 ? UINT64_MAX : (uint64_t{1} << bits) - 1;
+            const uint64_t ticks = (ts[1] - ts[0]) & mask;
+            if (ticks > 0) {
+                double gpu_us = static_cast<double>(ticks) * static_cast<double>(ctx.cap.timestamp_period_ns) * 1e-3;
                 return gpu_us;
             }
         }
@@ -596,7 +617,8 @@ std::vector<DeviceInfo> discover_vulkan_devices() {
     return res;
 }
 
-void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunReport& report) {
+static void run_vulkan_benchmarks_impl(const RunOptions& opts, const NvmlSession& nvml, RunReport& report,
+                                       bool profile_only) {
     VkInstance inst = create_vk_instance();
     if (!inst) return;
     auto caps = enumerate_vk_caps(inst);
@@ -608,6 +630,10 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
         if (opts.vulkan_device_filter >= 0 && cap.info.index != opts.vulkan_device_filter) {
             continue;
         }
+        const bool calibrate = profile_only || !opts.out_profile.empty();
+        const bool full_transfer = !profile_only && opts.suite_transfer;
+        const bool full_launch = !profile_only && opts.suite_launch;
+        const bool full_gemm = !profile_only && opts.suite_gemm;
         VkContext ctx;
         if (!ctx.init(cap)) continue;
 
@@ -628,14 +654,17 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                                                      std::max<uint64_t>(16ULL * 1024 * 1024, cap.device_local_bytes / 6));
         uint64_t flush_bytes = std::min<uint64_t>(64ULL * 1024 * 1024, max_safe_alloc);
         VkBuf flush_src, flush_dst;
-        ctx.alloc_buffer(flush_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, flush_src);
-        ctx.alloc_buffer(flush_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, flush_dst);
         VkPipe pipe_copy;
-        bool has_copy = pipe_copy.create(ctx, spv::copy_vec4_words, spv::copy_vec4_size, 2, 8);
-        if (has_copy && flush_src.buf && flush_dst.buf) pipe_copy.bind_buffers({&flush_src, &flush_dst});
+        if (full_gemm || (!profile_only && opts.suite_context)) {
+            ctx.alloc_buffer(flush_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, flush_src);
+            ctx.alloc_buffer(flush_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, flush_dst);
+            if (flush_src.buf && flush_dst.buf && pipe_copy.create(ctx, spv::copy_vec4_words, spv::copy_vec4_size, 2, 8)) {
+                pipe_copy.bind_buffers({&flush_src, &flush_dst});
+            }
+        }
 
         auto flush_l2 = [&]() {
-            if (!has_copy || !flush_src.buf || !flush_dst.buf) return;
+            if (!pipe_copy.dset) return;
             submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
                 vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_copy.pipe);
                 vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_copy.layout, 0, 1, &pipe_copy.dset, 0, nullptr);
@@ -646,23 +675,20 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             }, false);
         };
 
-        RooflineDiagnostic roof;
-        roof.backend = BackendKind::Vulkan;
-        roof.device_index = cap.info.index;
-        roof.device_name = cap.info.name;
-
-        double measured_peak_bw = 0.0;
-        double measured_peak_fp16 = 0.0;
-        double measured_peak_fp32 = 0.0;
-        std::string dev_prefix = "vk" + std::to_string(cap.info.index);
-        auto record_skip = [&](const char* suite, const std::string& suffix, const std::string& name,
-                               const char* reason, bool expected) {
+        const std::string dev_prefix = "vk" + std::to_string(cap.info.index);
+        auto entry = [&](std::string suite, std::string suffix, std::string name, std::string dtype = {}) {
             BenchmarkEntry e;
             e.id = dev_prefix + "." + suite + "." + suffix;
-            e.suite = suite;
-            e.name = name;
+            e.suite = std::move(suite);
+            e.name = std::move(name);
             e.backend = BackendKind::Vulkan;
             e.device_index = cap.info.index;
+            e.dtype = std::move(dtype);
+            return e;
+        };
+        auto record_skip = [&](const char* suite, const std::string& suffix, const std::string& name,
+                               const char* reason, bool expected) {
+            auto e = entry(suite, suffix, name);
             e.status = "skip";
             e.notes = reason;
             e.expected_skip = expected;
@@ -677,129 +703,119 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             }
         };
 
-        // (a) Transfer ladder (4KB -> up to 512MB clamped safely)
-        if (opts.suite_transfer) {
-            uint64_t cap_transfer = std::min<uint64_t>(512ULL * 1024 * 1024, max_safe_alloc);
-            if (opts.quick) cap_transfer = std::min<uint64_t>(cap_transfer, 256ULL * 1024 * 1024);
-            std::vector<uint64_t> sizes = {
-                4ULL * 1024, 16ULL * 1024, 64ULL * 1024, 256ULL * 1024,
-                1024ULL * 1024, 4ULL * 1024 * 1024, 16ULL * 1024 * 1024,
-                64ULL * 1024 * 1024, 256ULL * 1024 * 1024, 512ULL * 1024 * 1024
-            };
-            VkBuf stage, dev_a, dev_b;
-            ctx.alloc_buffer(cap_transfer,
-                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                             stage, true);
-            ctx.alloc_buffer(cap_transfer,
-                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                             dev_a);
-            ctx.alloc_buffer(cap_transfer,
-                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                             dev_b);
-            const bool buffers_ready = stage.mapped && dev_a.buf && dev_b.buf;
-            if (buffers_ready) std::memset(stage.mapped, 0x3C, cap_transfer);
+        // (a) Staged transfers and device-local copy bandwidth
+        if (full_transfer || calibrate) {
+            const uint64_t limit = full_transfer ? (opts.quick ? 256 : 512) * kMiB : kVulkanBulkTransferBytes;
+            const uint64_t capacity = std::min(limit, max_safe_alloc) / kMiB * kMiB;
+            const uint64_t bulk = std::min<uint64_t>(kVulkanBulkTransferBytes, capacity);
+            std::vector<uint64_t> sizes = full_transfer
+                ? std::vector<uint64_t>{kVulkanSmallTransferBytes, 16 * 1024, 64 * 1024, 256 * 1024,
+                                        kMiB, 4 * kMiB, 16 * kMiB, kVulkanBulkTransferBytes, 256 * kMiB}
+                : std::vector<uint64_t>{kVulkanSmallTransferBytes, kVulkanBulkTransferBytes};
+            if (full_transfer && !opts.quick) sizes.push_back(512 * kMiB);
+            if (!std::binary_search(sizes.begin(), sizes.end(), bulk) && bulk > kVulkanSmallTransferBytes) {
+                sizes.insert(std::lower_bound(sizes.begin(), sizes.end(), bulk), bulk);
+            }
 
-            std::vector<std::pair<uint64_t, double>> h2d_fit;
-            if (opts.quick) sizes.pop_back();
-            for (uint64_t sz : sizes) {
-                if (sz > cap_transfer || !buffers_ready) {
-                    BenchmarkEntry e;
-                    e.id = dev_prefix + ".transfer.unavailable." + format_bytes_label(sz);
-                    e.suite = "transfer";
-                    e.name = "Transfer probes " + format_bytes_label(sz);
-                    e.backend = BackendKind::Vulkan;
-                    e.device_index = cap.info.index;
-                    e.shape["bytes"] = static_cast<int64_t>(sz);
-                    e.status = "skip";
-                    e.expected_skip = sz > cap_transfer;
-                    e.notes = e.expected_skip ? "Transfer size exceeds the device buffer limit"
-                                              : "Could not allocate or map Vulkan transfer buffers";
-                    report.benchmarks.push_back(std::move(e));
+            constexpr auto usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            const bool discrete = cap.info.compute_capability == "Discrete";
+            VkBuf stage, dev_a, dev_b;
+            // Exclude BAR memory on discrete GPUs so only the device endpoint is in VRAM.
+            const auto host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            const auto forbid = discrete ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : VkMemoryPropertyFlagBits{};
+            const bool staging_type = ctx.find_mem_type(UINT32_MAX, host_memory, forbid) != UINT32_MAX;
+            if (staging_type) ctx.alloc_buffer(capacity, usage, host_memory, stage, true, forbid);
+            ctx.alloc_buffer(capacity, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, dev_a);
+            ctx.alloc_buffer(capacity, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, dev_b);
+            if (stage.mapped) std::memset(stage.mapped, 0x3C, capacity);
+            const bool ready = dev_a.buf && dev_b.buf && capacity > 0 &&
+                submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
+                    vkCmdFillBuffer(c, dev_a.buf, 0, capacity, 0x3C3C3C3Cu);
+                    vkCmdFillBuffer(c, dev_b.buf, 0, capacity, 0x3C3C3C3Cu);
+                }, false) > 0.0;
+            if (!stage.mapped) {
+                record_skip("transfer", "stage.unavailable", "Host staging",
+                            staging_type ? "Could not allocate or map Vulkan staging memory" :
+                                           "No suitable host-coherent system memory for staging", !staging_type);
+            }
+
+            const int transfer_iters = full_transfer ? iters : opts.probe_iters(3, 5);
+            for (const uint64_t bytes : sizes) {
+                const auto label = format_bytes_label(bytes);
+                if (bytes > capacity || !ready) {
+                    record_skip("transfer", "unavailable." + label, "Transfer probes " + label,
+                                bytes > capacity ? "Transfer size exceeds the device buffer limit" :
+                                                   "Could not initialize device-local transfer buffers", bytes > capacity);
                     continue;
                 }
-                std::vector<double> s_h2d, s_d2h, s_d2d, s_bidir;
-                for (int it = -warmup; it < iters; ++it) {
-                    double us_h2d = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
-                        VkBufferCopy region{0, 0, sz};
-                        vkCmdCopyBuffer(c, stage.buf, dev_a.buf, 1, &region);
-                    }, false);
-                    double us_d2h = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
-                        VkBufferCopy region{0, 0, sz};
-                        vkCmdCopyBuffer(c, dev_a.buf, stage.buf, 1, &region);
-                    }, false);
-                    double us_d2d = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
-                        VkBufferCopy region{0, 0, sz};
-                        vkCmdCopyBuffer(c, dev_a.buf, dev_b.buf, 1, &region);
-                    }, true);
-                    double us_bi = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
-                        VkBufferCopy r1{0, 0, sz / 2};
-                        VkBufferCopy r2{sz / 2, sz / 2, sz / 2};
-                        vkCmdCopyBuffer(c, stage.buf, dev_a.buf, 1, &r1);
-                        vkCmdCopyBuffer(c, dev_b.buf, stage.buf, 1, &r2);
-                    }, false);
-                    if (it >= 0) {
-                        s_h2d.push_back(us_h2d);
-                        s_d2h.push_back(us_d2h);
-                        s_d2d.push_back(us_d2d);
-                        s_bidir.push_back(us_bi);
+                auto measure_transfer = [&](const char* kind, const char* name, uint64_t traffic, auto&& record) {
+                    std::vector<double> samples;
+                    for (int it = -warmup; it < transfer_iters; ++it) {
+                        const double us = submit_and_time_us(ctx, cmd, fence, record);
+                        if (it >= 0) samples.push_back(us);
                     }
-                }
-                auto add_xfer = [&](const char* kind, const char* label, const std::vector<double>& smp, uint64_t bytes_traffic, bool record_bw) {
-                    auto ts = compute_timing_stats(smp, "us");
-                    add_nvml_sample(ts);
-                    double bw = ts.median > 0.0 ? static_cast<double>(bytes_traffic) / (ts.median * 1000.0) : 0.0;
-                    if (record_bw) measured_peak_bw = std::max(measured_peak_bw, bw);
-                    BenchmarkEntry e;
-                    e.id = dev_prefix + ".transfer." + kind + "." + format_bytes_label(sz);
-                    e.suite = "transfer";
-                    e.name = std::string(label) + " " + format_bytes_label(sz);
-                    e.backend = BackendKind::Vulkan;
-                    e.device_index = cap.info.index;
-                    e.dtype = "bytes";
-                    e.shape["bytes"] = static_cast<int64_t>(sz);
-                    e.timing = ts;
-                    e.metrics.achieved_bandwidth_gbps = bw;
-                    e.metrics.bottleneck = (sz < 256ULL * 1024) ? BottleneckKind::LaunchBound : BottleneckKind::BandwidthBound;
+                    auto e = entry("transfer", std::string(kind) + "." + label, std::string(name) + " " + label, "bytes");
+                    e.shape["bytes"] = static_cast<int64_t>(bytes);
+                    e.timing = compute_timing_stats(samples, "us");
+                    add_nvml_sample(*e.timing);
+                    if (has_valid_measurement(e)) {
+                        e.metrics.achieved_bandwidth_gbps = traffic / (e.timing->median * 1000.0);
+                    }
+                    e.metrics.bottleneck = bytes < 256 * 1024 ? BottleneckKind::LaunchBound : BottleneckKind::BandwidthBound;
                     report.benchmarks.push_back(std::move(e));
-                    return ts.median;
                 };
-                double med_h2d = add_xfer("h2d_stage", "Stage H2D", s_h2d, sz, false);
-                if (med_h2d > 0.0) h2d_fit.push_back({sz, med_h2d});
-                add_xfer("d2h_stage", "Stage D2H", s_d2h, sz, false);
-                add_xfer("vram_d2d", "VRAM D2D", s_d2d, sz * 2ULL, sz >= 64ULL * 1024 * 1024 || sz == cap_transfer);
-                add_xfer("bidir", "Bidir H2D+D2H", s_bidir, sz, false);
+                const VkBufferCopy whole{0, 0, bytes};
+                if (stage.mapped) {
+                    measure_transfer("h2d_stage", "Stage H2D", bytes, [&](VkCommandBuffer c) {
+                        vkCmdCopyBuffer(c, stage.buf, dev_a.buf, 1, &whole);
+                    });
+                    measure_transfer("d2h_stage", "Stage D2H", bytes, [&](VkCommandBuffer c) {
+                        vkCmdCopyBuffer(c, dev_a.buf, stage.buf, 1, &whole);
+                    });
+                }
+                if (full_transfer || bytes == bulk) {
+                    measure_transfer("vram_d2d", "VRAM D2D", 2 * bytes, [&](VkCommandBuffer c) {
+                        vkCmdCopyBuffer(c, dev_a.buf, dev_b.buf, 1, &whole);
+                    });
+                }
+                if (full_transfer && stage.mapped) {
+                    measure_transfer("bidir", "Bidir H2D+D2H", bytes, [&](VkCommandBuffer c) {
+                        const VkBufferCopy first{0, 0, bytes / 2};
+                        const VkBufferCopy second{bytes / 2, bytes / 2, bytes / 2};
+                        vkCmdCopyBuffer(c, stage.buf, dev_a.buf, 1, &first);
+                        vkCmdCopyBuffer(c, dev_b.buf, stage.buf, 1, &second);
+                    });
+                }
             }
-            auto [t0_us, asymp_bw] = fit_transfer_model(h2d_fit);
-            roof.dma_startup_latency_us = t0_us;
-            roof.dma_asymp_bw_gbps = asymp_bw;
-
             ctx.free_buffer(stage);
             ctx.free_buffer(dev_a);
             ctx.free_buffer(dev_b);
         }
 
         // (b) Cache & memory hierarchy ladder
-        if (opts.suite_cache) {
+        if (!profile_only && opts.suite_cache) {
             uint64_t max_ws = std::min<uint64_t>(256ULL * 1024 * 1024, max_safe_alloc);
             VkBuf ws_buf, sink_buf;
-            ctx.alloc_buffer(max_ws, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, ws_buf);
+            ctx.alloc_buffer(max_ws, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, ws_buf);
             ctx.alloc_buffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, sink_buf);
             VkPipe pipe_cache;
             if (ws_buf.buf && sink_buf.buf && pipe_cache.create(ctx, spv::cache_ladder_words, spv::cache_ladder_size, 2, 8)) {
                 pipe_cache.bind_buffers({&ws_buf, &sink_buf});
+                const bool initialized = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
+                    vkCmdFillBuffer(c, ws_buf.buf, 0, VK_WHOLE_SIZE, 0x3C3C3C3Cu);
+                }, false) > 0.0;
                 const std::vector<uint64_t> ws_sizes = {
                     4ULL * 1024, 16ULL * 1024, 64ULL * 1024, 256ULL * 1024,
                     1024ULL * 1024, 4ULL * 1024 * 1024, 16ULL * 1024 * 1024,
                     64ULL * 1024 * 1024, 256ULL * 1024 * 1024
                 };
                 for (uint64_t ws : ws_sizes) {
-                    if (ws > max_ws) {
+                    if (ws > max_ws || !initialized) {
                         const auto label = format_bytes_label(ws);
                         record_skip("cache", "read." + label, "Cache ladder " + label,
-                                    "Working set exceeds the device buffer limit", true);
+                                    ws > max_ws ? "Working set exceeds the device buffer limit" :
+                                                  "Could not initialize the cache ladder buffer", ws > max_ws);
                         continue;
                     }
                     uint32_t ws_vec4 = static_cast<uint32_t>(ws / 16ULL);
@@ -818,9 +834,6 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     }
                     auto ts = compute_timing_stats(samples, "us");
                     double bw = static_cast<double>(ws * repeats) / (ts.median * 1000.0);
-                    if (ws >= 128ULL * 1024 * 1024 || (max_ws < 128ULL * 1024 * 1024 && ws >= 64ULL * 1024 * 1024)) {
-                        measured_peak_bw = std::max(measured_peak_bw, bw);
-                    }
 
                     BenchmarkEntry e;
                     e.id = dev_prefix + ".cache.read." + format_bytes_label(ws);
@@ -840,263 +853,178 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             ctx.free_buffer(sink_buf);
         }
 
-        // (c) Launch & submission floor: single submit vs single-cmdbuf 500 dispatches + barriers
-        if (opts.suite_launch) {
+        // (c) Launch and submission floor
+        if (full_launch || calibrate) {
             VkBuf noop_buf;
             ctx.alloc_buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, noop_buf);
             VkPipe pipe_noop;
             if (noop_buf.buf && pipe_noop.create(ctx, spv::noop_words, spv::noop_size, 1, 4)) {
                 pipe_noop.bind_buffers({&noop_buf});
-                const int N_DISPATCH = 500;
-                std::vector<double> s_single, s_nobar, s_bar;
-                for (int it = -warmup; it < iters; ++it) {
-                    double u1 = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
-                        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_noop.pipe);
-                        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_noop.layout, 0, 1, &pipe_noop.dset, 0, nullptr);
-                        uint32_t flag = 0;
-                        vkCmdPushConstants(c, pipe_noop.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &flag);
-                        vkCmdDispatch(c, 1, 1, 1);
-                    }, false);
-
-                    // Single command buffer 500 dispatches (host wall-clock per dispatch)
-                    vkResetCommandBuffer(cmd, 0);
-                    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-                    vkBeginCommandBuffer(cmd, &bi);
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_noop.pipe);
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_noop.layout, 0, 1, &pipe_noop.dset, 0, nullptr);
-                    uint32_t flag = 0;
-                    vkCmdPushConstants(cmd, pipe_noop.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &flag);
-                    for (int d = 0; d < N_DISPATCH; ++d) vkCmdDispatch(cmd, 1, 1, 1);
-                    vkEndCommandBuffer(cmd);
-                    vkResetFences(ctx.dev, 1, &fence);
-                    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
-                    auto t0 = Clock::now();
-                    vkQueueSubmit(ctx.queue, 1, &si, fence);
-                    vkWaitForFences(ctx.dev, 1, &fence, VK_TRUE, UINT64_MAX);
-                    double u_nobar = std::chrono::duration<double, std::micro>(Clock::now() - t0).count() / N_DISPATCH;
-
-                    // Single command buffer 500 dispatches WITH pipeline memory barriers
-                    vkResetCommandBuffer(cmd, 0);
-                    vkBeginCommandBuffer(cmd, &bi);
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_noop.pipe);
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_noop.layout, 0, 1, &pipe_noop.dset, 0, nullptr);
-                    vkCmdPushConstants(cmd, pipe_noop.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &flag);
-                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
-                    for (int d = 0; d < N_DISPATCH; ++d) {
-                        vkCmdDispatch(cmd, 1, 1, 1);
-                        if (d + 1 < N_DISPATCH) {
-                            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                                 0, 1, &mb, 0, nullptr, 0, nullptr);
-                        }
+                const int launch_iters = full_launch ? iters : opts.probe_iters(3, 5);
+                auto measure_launch = [&](int dispatches, bool barriers) {
+                    std::vector<double> samples;
+                    for (int it = -warmup; it < launch_iters; ++it) {
+                        const double us = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
+                            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_noop.pipe);
+                            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_noop.layout,
+                                                    0, 1, &pipe_noop.dset, 0, nullptr);
+                            uint32_t flag = 0;
+                            vkCmdPushConstants(c, pipe_noop.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &flag);
+                            const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                                          VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+                            for (int d = 0; d < dispatches; ++d) {
+                                vkCmdDispatch(c, 1, 1, 1);
+                                if (barriers && d + 1 < dispatches) {
+                                    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                                         1, &barrier, 0, nullptr, 0, nullptr);
+                                }
+                            }
+                        }, false);
+                        if (it >= 0) samples.push_back(us / dispatches);
                     }
-                    vkEndCommandBuffer(cmd);
-                    vkResetFences(ctx.dev, 1, &fence);
-                    auto b0 = Clock::now();
-                    vkQueueSubmit(ctx.queue, 1, &si, fence);
-                    vkWaitForFences(ctx.dev, 1, &fence, VK_TRUE, UINT64_MAX);
-                    double u_bar = std::chrono::duration<double, std::micro>(Clock::now() - b0).count() / N_DISPATCH;
-
-                    if (it >= 0) {
-                        s_single.push_back(u1);
-                        s_nobar.push_back(u_nobar);
-                        s_bar.push_back(u_bar);
+                    return compute_timing_stats(samples, "us");
+                };
+                auto single = entry("launch", "single_submit", "Single QueueSubmit+Fence", "none");
+                single.timing = measure_launch(1, false);
+                single.metrics.bottleneck = BottleneckKind::LaunchBound;
+                if (full_launch) {
+                    for (const bool barriers : {false, true}) {
+                        auto batched = entry("launch", barriers ? "cmdbuf_500_barrier" : "cmdbuf_500_nobarrier",
+                                             barriers ? "SingleCmdBuf 500x + barriers" : "SingleCmdBuf 500x (no barrier)", "none");
+                        batched.timing = measure_launch(500, barriers);
+                        batched.metrics.speedup_vs_baseline = single.timing->median / std::max(1e-6, batched.timing->median);
+                        batched.metrics.baseline_id = single.id;
+                        batched.metrics.bottleneck = BottleneckKind::LaunchBound;
+                        report.benchmarks.push_back(std::move(batched));
                     }
                 }
-                auto ts1 = compute_timing_stats(s_single, "us");
-                auto ts_nb = compute_timing_stats(s_nobar, "us");
-                auto ts_b = compute_timing_stats(s_bar, "us");
-                roof.launch_floor_us = ts1.median;
-                roof.graph_replay_us = ts_b.median;
-
-                BenchmarkEntry e1;
-                e1.id = dev_prefix + ".launch.single_submit";
-                e1.suite = "launch";
-                e1.name = "Single QueueSubmit+Fence";
-                e1.backend = BackendKind::Vulkan;
-                e1.device_index = cap.info.index;
-                e1.dtype = "none";
-                e1.timing = ts1;
-                e1.metrics.bottleneck = BottleneckKind::LaunchBound;
-                report.benchmarks.push_back(std::move(e1));
-
-                BenchmarkEntry e2;
-                e2.id = dev_prefix + ".launch.cmdbuf_500_nobarrier";
-                e2.suite = "launch";
-                e2.name = "SingleCmdBuf 500x (no barrier)";
-                e2.backend = BackendKind::Vulkan;
-                e2.device_index = cap.info.index;
-                e2.dtype = "none";
-                e2.timing = ts_nb;
-                e2.metrics.speedup_vs_baseline = ts1.median / std::max(1e-6, ts_nb.median);
-                e2.metrics.baseline_id = dev_prefix + ".launch.single_submit";
-                e2.metrics.bottleneck = BottleneckKind::LaunchBound;
-                report.benchmarks.push_back(std::move(e2));
-
-                BenchmarkEntry e3;
-                e3.id = dev_prefix + ".launch.cmdbuf_500_barrier";
-                e3.suite = "launch";
-                e3.name = "SingleCmdBuf 500x + barriers";
-                e3.backend = BackendKind::Vulkan;
-                e3.device_index = cap.info.index;
-                e3.dtype = "none";
-                e3.timing = ts_b;
-                e3.metrics.speedup_vs_baseline = ts1.median / std::max(1e-6, ts_b.median);
-                e3.metrics.baseline_id = dev_prefix + ".launch.single_submit";
-                e3.metrics.bottleneck = BottleneckKind::LaunchBound;
-                report.benchmarks.push_back(std::move(e3));
+                report.benchmarks.push_back(std::move(single));
+            } else {
+                record_skip("launch", "unavailable", "Vulkan launch floor", "Could not set up the no-op dispatch", false);
             }
             ctx.free_buffer(noop_buf);
         }
 
-        // (d) LLM/DiT Matrix suite: Prefill GEMM + Decode GEMV
-        if (opts.suite_gemm) {
-            struct GemmCfg { uint32_t M, N, K; const char* tag; };
-            std::vector<GemmCfg> gemms = {
-                {128, 2048, 2048, "128x2048x2048"},
-                {512, 2048, 2048, "512x2048x2048"},
-                {2048, 2048, 2048, "2048x2048x2048"}
+        // (d) Prefill GEMM
+        if (full_gemm || calibrate) {
+            struct GemmShape { uint32_t M, N, K; const char* tag; };
+            std::vector<GemmShape> gemms{{512, 2048, 2048, "512x2048x2048"}};
+            if (full_gemm) {
+                gemms.insert(gemms.begin(), {128, 2048, 2048, "128x2048x2048"});
+                gemms.push_back({2048, 2048, 2048, "2048x2048x2048"});
+                if (cap.info.compute_capability == "Discrete" && !opts.quick) {
+                    gemms.push_back({512, 4096, 4096, "512x4096x4096"});
+                    gemms.push_back({2048, 4096, 4096, "2048x4096x4096"});
+                }
+            }
+            const auto fits = [&](const GemmShape& shape) {
+                return std::max({shape.M * shape.K, shape.K * shape.N, shape.M * shape.N}) * sizeof(float) <= max_safe_alloc;
             };
-            if (cap.info.compute_capability == "Discrete" && !opts.quick) {
-                gemms.push_back({512, 4096, 4096, "512x4096x4096"});
-                gemms.push_back({2048, 4096, 4096, "2048x4096x4096"});
-            }
-
-            uint32_t maxM = 2048, maxN = 4096, maxK = 4096;
-            uint64_t a_bytes = static_cast<uint64_t>(maxM) * maxK * 4;
-            uint64_t b_bytes = static_cast<uint64_t>(maxK) * maxN * 4;
-            uint64_t c_bytes = static_cast<uint64_t>(maxM) * maxN * 4;
-            // Clamp for integrated GPU memory limits
-            if (a_bytes + b_bytes + c_bytes > max_safe_alloc * 2) {
-                maxN = 2048; maxK = 2048;
-                a_bytes = static_cast<uint64_t>(maxM) * maxK * 4;
-                b_bytes = static_cast<uint64_t>(maxK) * maxN * 4;
-                c_bytes = static_cast<uint64_t>(maxM) * maxN * 4;
-            }
-            VkBuf matA, matB, matC;
-            ctx.alloc_buffer(a_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, matA);
-            ctx.alloc_buffer(b_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, matB);
-            ctx.alloc_buffer(c_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, matC);
-
-            VkPipe pipe_fp32, pipe_fp16_fb, pipe_fp16_coop;
-            const bool matrices_ready = matA.buf && matB.buf && matC.buf;
-            bool has_fp32 = matrices_ready && pipe_fp32.create(ctx, spv::gemm_fp32_words, spv::gemm_fp32_size, 3, 12);
-            if (has_fp32) pipe_fp32.bind_buffers({&matA, &matB, &matC});
-
-            bool use_coop = false;
-            // Cooperative matrix shader targets 32-wide subgroups (4 subgroups per 32x32 CTA) on discrete GPUs.
-            if (matrices_ready && cap.has_coop_fp16_16x16x16 && cap.info.subgroup_size == 32 &&
-                cap.info.compute_capability == "Discrete") {
-                if (pipe_fp16_coop.create(ctx, spv::gemm_coop_fp16_words, spv::gemm_coop_fp16_size, 3, 12)) {
-                    pipe_fp16_coop.bind_buffers({&matA, &matB, &matC});
-                    use_coop = true;
+            if (full_gemm || ctx.cap.info.cooperative_matrix) {
+                uint64_t a_bytes = 0, b_bytes = 0, c_bytes = 0;
+                for (const auto& shape : gemms) {
+                    if (!fits(shape)) continue;
+                    a_bytes = std::max<uint64_t>(a_bytes, sizeof(float) * shape.M * shape.K);
+                    b_bytes = std::max<uint64_t>(b_bytes, sizeof(float) * shape.K * shape.N);
+                    c_bytes = std::max<uint64_t>(c_bytes, sizeof(float) * shape.M * shape.N);
                 }
-            }
-            bool has_fp16_fb = false;
-            if (matrices_ready && !use_coop && cap.has_16bit_storage && cap.has_float16_int8) {
-                has_fp16_fb = pipe_fp16_fb.create(ctx, spv::gemm_fp16_fallback_words, spv::gemm_fp16_fallback_size, 3, 12);
-                if (has_fp16_fb) pipe_fp16_fb.bind_buffers({&matA, &matB, &matC});
-            }
-
-            for (const auto& cfg : gemms) {
-                const bool fits = cfg.N <= maxN && cfg.K <= maxK;
-                if (!fits || !has_fp32) {
-                    record_skip("gemm", std::string("fp32.") + cfg.tag, std::string("GEMM FP32 ") + cfg.tag,
-                                !fits ? "GEMM shape exceeds the device buffer limit" :
-                                matrices_ready ? "Could not create the FP32 GEMM pipeline" : "Could not allocate GEMM buffers",
-                                !fits);
+                VkBuf mat_a, mat_b, mat_c;
+                constexpr auto input_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                if (a_bytes > 0) {
+                    ctx.alloc_buffer(a_bytes, input_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mat_a);
+                    ctx.alloc_buffer(b_bytes, input_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mat_b);
+                    ctx.alloc_buffer(c_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mat_c);
                 }
-                if (!fits || (!use_coop && !has_fp16_fb)) {
-                    const bool unsupported = !cap.has_16bit_storage || !cap.has_float16_int8;
-                    record_skip("gemm", std::string("fp16.") + cfg.tag, std::string("GEMM FP16 ") + cfg.tag,
-                                !fits ? "GEMM shape exceeds the device buffer limit" :
-                                unsupported ? "Device lacks FP16 shader or storage support" :
-                                matrices_ready ? "Could not create the FP16 GEMM pipeline" : "Could not allocate GEMM buffers",
-                                !fits || unsupported);
-                }
-                if (!fits) continue;
-                const int n_it = opts.probe_iters(7, 15);
+                constexpr VkSpecializationMapEntry tile_map[] = {
+                    {0, offsetof(CoopTile, m), sizeof(uint32_t)},
+                    {1, offsetof(CoopTile, n), sizeof(uint32_t)},
+                    {2, offsetof(CoopTile, k), sizeof(uint32_t)},
+                };
+                const int gemm_iters = full_gemm ? opts.probe_iters(7, 15) : opts.probe_iters(3, 5);
+                auto measure_gemm = [&](const char* dtype, const char* label, const uint32_t* shader, size_t shader_size,
+                                        uint32_t input_bytes, uint32_t pattern, const CoopTile& tile = {}) {
+                    const bool coop = tile.m != 0;
+                    VkPipe pipe;
+                    const VkSpecializationInfo specialization{3, tile_map, sizeof(tile), &tile};
+                    if (!mat_a.buf || !mat_b.buf || !mat_c.buf ||
+                        !pipe.create(ctx, shader, shader_size, 3, 12, coop ? &specialization : nullptr)) return false;
+                    pipe.bind_buffers({&mat_a, &mat_b, &mat_c});
+                    if (submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
+                        vkCmdFillBuffer(c, mat_a.buf, 0, mat_a.size, pattern);
+                        vkCmdFillBuffer(c, mat_b.buf, 0, mat_b.size, pattern);
+                    }, false) <= 0.0) return false;
 
-                if (has_fp32) {
-                    std::vector<double> smp;
-                    for (int it = -warmup; it < n_it; ++it) {
-                        if (it >= 0) flush_l2();
-                        double us = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
-                            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_fp32.pipe);
-                            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_fp32.layout, 0, 1, &pipe_fp32.dset, 0, nullptr);
-                            struct { uint32_t M, N, K; } pc{cfg.M, cfg.N, cfg.K};
-                            vkCmdPushConstants(c, pipe_fp32.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, &pc);
-                            vkCmdDispatch(c, (cfg.N + 15u) / 16u, (cfg.M + 15u) / 16u, 1);
-                        }, true);
-                        if (it >= 0) smp.push_back(us);
+                    const uint32_t group_m = coop ? tile.m : 16;
+                    const uint32_t group_n = coop ? tile.n * (kCoopWorkgroupSize / cap.info.subgroup_size) : 16;
+                    for (const auto& shape : gemms) {
+                        const std::string suffix = std::string(dtype) + "." + shape.tag;
+                        const std::string name = std::string(label) + " " + shape.tag;
+                        if (!fits(shape)) {
+                            record_skip("gemm", suffix, name, "GEMM shape exceeds the device buffer limit", true);
+                            continue;
+                        }
+                        std::vector<double> samples;
+                        for (int it = -warmup; it < gemm_iters; ++it) {
+                            if (it >= 0) flush_l2();
+                            const double us = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
+                                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipe);
+                                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &pipe.dset, 0, nullptr);
+                                const uint32_t push[]{shape.M, shape.N, shape.K};
+                                vkCmdPushConstants(c, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+                                vkCmdDispatch(c, (shape.N + group_n - 1) / group_n, shape.M / group_m, 1);
+                            });
+                            if (it >= 0) samples.push_back(us);
+                        }
+                        auto e = entry("gemm", suffix, name, dtype);
+                        e.shape = {{"M", shape.M}, {"N", shape.N}, {"K", shape.K}};
+                        e.timing = compute_timing_stats(samples, "us");
+                        add_nvml_sample(*e.timing);
+                        const double ops = 2.0 * shape.M * shape.N * shape.K;
+                        const double bytes = input_bytes * (static_cast<double>(shape.M) * shape.K +
+                                                            static_cast<double>(shape.K) * shape.N) +
+                                             4.0 * shape.M * shape.N;
+                        if (has_valid_measurement(e)) e.metrics.achieved_tflops = ops / (e.timing->median * 1e6);
+                        e.metrics.arithmetic_intensity_flops_per_byte = ops / bytes;
+                        e.metrics.bottleneck = BottleneckKind::ComputeBound;
+                        if (coop) {
+                            e.metrics.extra_strings["compute_path"] = "tensor_core";
+                            e.notes = "VK_KHR_cooperative_matrix " + std::to_string(tile.m) + "x" +
+                                      std::to_string(tile.n) + "x" + std::to_string(tile.k);
+                        } else if (input_bytes == 2) {
+                            e.notes = "Fallback shared-memory FP16 GEMM";
+                        }
+                        report.benchmarks.push_back(std::move(e));
                     }
-                    auto ts = compute_timing_stats(smp, "us");
-                    add_nvml_sample(ts);
-                    double flops = 2.0 * cfg.M * cfg.N * cfg.K;
-                    double bytes = 4.0 * (static_cast<double>(cfg.M) * cfg.K + static_cast<double>(cfg.K) * cfg.N + static_cast<double>(cfg.M) * cfg.N);
-                    double tf = ts.median > 0.0 ? flops / (ts.median * 1e6) : 0.0;
-                    measured_peak_fp32 = std::max(measured_peak_fp32, tf);
-                    BenchmarkEntry e;
-                    e.id = dev_prefix + ".gemm.fp32." + cfg.tag;
-                    e.suite = "gemm";
-                    e.name = std::string("GEMM FP32 ") + cfg.tag;
-                    e.backend = BackendKind::Vulkan;
-                    e.device_index = cap.info.index;
-                    e.dtype = "fp32";
-                    e.shape = {{"M", cfg.M}, {"N", cfg.N}, {"K", cfg.K}};
-                    e.timing = ts;
-                    e.metrics.achieved_tflops = tf;
-                    e.metrics.arithmetic_intensity_flops_per_byte = flops / bytes;
-                    e.metrics.bottleneck = BottleneckKind::ComputeBound;
-                    report.benchmarks.push_back(std::move(e));
+                    return true;
+                };
+                if (full_gemm && !measure_gemm("fp32", "GEMM FP32", spv::gemm_fp32_words, spv::gemm_fp32_size,
+                                               4, 0x3F000000u)) {
+                    record_skip("gemm", "fp32.unavailable", "GEMM FP32", "Could not set up FP32 GEMM", false);
                 }
-
-                if (use_coop || has_fp16_fb) {
-                    VkPipe& p16 = use_coop ? pipe_fp16_coop : pipe_fp16_fb;
-                    std::vector<double> smp;
-                    for (int it = -warmup; it < n_it; ++it) {
-                        if (it >= 0) flush_l2();
-                        double us = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
-                            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, p16.pipe);
-                            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, p16.layout, 0, 1, &p16.dset, 0, nullptr);
-                            struct { uint32_t M, N, K; } pc{cfg.M, cfg.N, cfg.K};
-                            vkCmdPushConstants(c, p16.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, &pc);
-                            if (use_coop) {
-                                vkCmdDispatch(c, (cfg.N + 31u) / 32u, (cfg.M + 31u) / 32u, 1);
-                            } else {
-                                vkCmdDispatch(c, (cfg.N + 15u) / 16u, (cfg.M + 15u) / 16u, 1);
-                            }
-                        }, true);
-                        if (it >= 0) smp.push_back(us);
-                    }
-                    auto ts = compute_timing_stats(smp, "us");
-                    add_nvml_sample(ts);
-                    double flops = 2.0 * cfg.M * cfg.N * cfg.K;
-                    double bytes = 2.0 * (static_cast<double>(cfg.M) * cfg.K + static_cast<double>(cfg.K) * cfg.N + static_cast<double>(cfg.M) * cfg.N);
-                    double tf = ts.median > 0.0 ? flops / (ts.median * 1e6) : 0.0;
-                    if (use_coop) measured_peak_fp16 = std::max(measured_peak_fp16, tf);
-                    BenchmarkEntry e;
-                    e.id = dev_prefix + ".gemm.fp16." + cfg.tag;
-                    e.suite = "gemm";
-                    e.name = std::string(use_coop ? "GEMM FP16(Coop) " : "GEMM FP16(Fallback) ") + cfg.tag;
-                    e.backend = BackendKind::Vulkan;
-                    e.device_index = cap.info.index;
-                    e.dtype = "fp16";
-                    if (use_coop) e.metrics.extra_strings["compute_path"] = "tensor_core";
-                    e.shape = {{"M", cfg.M}, {"N", cfg.N}, {"K", cfg.K}};
-                    e.timing = ts;
-                    e.metrics.achieved_tflops = tf;
-                    e.metrics.arithmetic_intensity_flops_per_byte = flops / bytes;
-                    e.metrics.bottleneck = BottleneckKind::ComputeBound;
-                    e.notes = use_coop ? "VK_KHR_cooperative_matrix 16x16x16" : "Fallback shared-mem FP16 GEMM";
-                    report.benchmarks.push_back(std::move(e));
+                const bool fp16_coop = ctx.cap.coop_fp16.m &&
+                    measure_gemm("fp16", "GEMM FP16(Coop)", spv::gemm_coop_fp16_words, spv::gemm_coop_fp16_size,
+                                 2, 0x38003800u, ctx.cap.coop_fp16);
+                if (full_gemm && !fp16_coop &&
+                    !measure_gemm("fp16", "GEMM FP16(Fallback)", spv::gemm_fp16_fallback_words,
+                                  spv::gemm_fp16_fallback_size, 2, 0x38003800u)) {
+                    record_skip("gemm", "fp16.unavailable", "GEMM FP16", "Could not set up FP16 GEMM", false);
                 }
+                if (ctx.cap.coop_int8.m &&
+                    !measure_gemm("int8", "GEMM INT8(Coop)", spv::gemm_coop_int8_words, spv::gemm_coop_int8_size,
+                                  1, 0x03030303u, ctx.cap.coop_int8)) {
+                    record_skip("gemm", "int8.unavailable", "GEMM INT8(Coop)", "Could not set up INT8 cooperative GEMM", true);
+                }
+                ctx.free_buffer(mat_a);
+                ctx.free_buffer(mat_b);
+                ctx.free_buffer(mat_c);
             }
-            ctx.free_buffer(matA);
-            ctx.free_buffer(matB);
-            ctx.free_buffer(matC);
+        }
 
+        if (full_gemm) {
             // Decode GEMV (M=1,4 in FP16, Q8_0, Q4_0)
             if (cap.has_subgroup_arith) {
+                const double measured_peak_bw = reduce_vulkan_roofline(report, cap.info).measured_peak_bw_gbps;
                 struct GemvCfg { uint32_t N, K; const char* label; };
                 std::vector<GemvCfg> gemvs = {
                     {4096, 4096, "4096x4096"},
@@ -1305,28 +1233,44 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             ctx.free_buffer(gdn_o);
         }
 
-        roof.measured_peak_bw_gbps = measured_peak_bw;
-        roof.measured_peak_tflops_fp16 = measured_peak_fp16;
-        roof.measured_peak_tflops_fp32 = measured_peak_fp32;
-        if (measured_peak_bw > 0.0) {
-            roof.ridge_point_fp16 = (measured_peak_fp16 * 1000.0) / measured_peak_bw;
-            roof.ridge_point_fp32 = (measured_peak_fp32 * 1000.0) / measured_peak_bw;
-        }
-        report.rooflines.push_back(std::move(roof));
+        auto roof = reduce_vulkan_roofline(report, cap.info);
+        if (profile_only && roof.measured_peak_bw_gbps > 0.0) report.devices.push_back(cap.info);
         for (auto& d : report.devices) {
             if (d.backend == BackendKind::Vulkan && d.index == cap.info.index) {
-                d.peak_bandwidth_gbps = measured_peak_bw;
-                d.peak_tflops_fp16 = measured_peak_fp16;
-                d.peak_tflops_fp32 = measured_peak_fp32;
+                d.peak_bandwidth_gbps = roof.measured_peak_bw_gbps;
+                d.peak_tflops_fp16 = roof.measured_peak_tflops_fp16;
+                d.peak_tflops_fp32 = roof.measured_peak_tflops_fp32;
             }
         }
+        report.rooflines.push_back(std::move(roof));
 
         ctx.free_buffer(flush_src);
         ctx.free_buffer(flush_dst);
         vkDestroyFence(ctx.dev, fence, nullptr);
+        if (profile_only && !report.devices.empty()) break;
     }
 
     vkDestroyInstance(inst, nullptr);
+}
+
+void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunReport& report) {
+    run_vulkan_benchmarks_impl(opts, nvml, report, false);
+}
+
+DeviceProfile probe_vulkan_profile(int device_index, const HostInfo& host) {
+    RunOptions opts;
+    opts.vulkan_device_filter = device_index;
+    opts.quick = true;
+    opts.warmup_iters = 1;
+    opts.measured_iters = 3;
+    RunReport report;
+    report.generated_at = utc_now_iso8601();
+    report.host = host;
+    run_vulkan_benchmarks_impl(opts, NvmlSession{""}, report, true);
+    if (report.devices.empty()) return {};
+    auto profile = make_device_profile(report, report.devices.front());
+    probe_cpu_ceilings(host, profile);
+    return profile;
 }
 
 } // namespace inferpeak

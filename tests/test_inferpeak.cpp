@@ -283,6 +283,94 @@ void test_device_profile_peaks() {
           profile.measured_int8_tc_tflops == exported.benchmarks.at(2).metrics.achieved_tflops);
 }
 
+void test_vulkan_profile_reduction() {
+    using namespace inferpeak;
+    RunReport report;
+    report.host.ram_mb = 32768;
+    auto& device = report.devices.emplace_back();
+    device.backend = BackendKind::Vulkan;
+    device.index = 1;
+    device.name = "Vulkan calibration GPU";
+    device.vram_total_mb = 512;
+    device.l2_cache_bytes = 4 * 1024 * 1024;
+
+    const auto add = [&](std::string id, std::string suite, double us) -> BenchmarkEntry& {
+        auto& e = report.benchmarks.emplace_back();
+        e.id = "vk1." + id;
+        e.suite = std::move(suite);
+        e.backend = device.backend;
+        e.device_index = device.index;
+        e.timing = compute_timing_stats({us}, "us");
+        return e;
+    };
+    constexpr int64_t mib = 1024 * 1024;
+    const auto transfer = [&](const char* id, int64_t bytes, double us, double bw) -> BenchmarkEntry& {
+        auto& e = add(id, "transfer", us);
+        e.shape["bytes"] = bytes;
+        e.metrics.achieved_bandwidth_gbps = bw;
+        return e;
+    };
+    transfer("transfer.h2d_stage.4KB", 4096, 3.123456789, 1);
+    transfer("transfer.d2h_stage.4KB", 4096, 5.123456789, 1);
+    transfer("transfer.h2d_stage.64MB", 64 * mib, 2000, 33.5);
+    transfer("transfer.d2h_stage.64MB", 64 * mib, 3000, 22.4);
+    transfer("transfer.h2d_stage.256MB", 256 * mib, 7000, 38.0);
+    transfer("transfer.vram_d2d.4KB", 4096, 1, 1000);
+    transfer("transfer.vram_d2d.64MB", 64 * mib, 100, 550.75);
+    transfer("transfer.vram_d2d.128MB", 128 * mib, 0, 2000);
+    transfer("transfer.vram_d2d.256MB", 256 * mib, 200, 800).device_index = 0;
+
+    auto& fallback = add("gemm.fp16.fallback", "gemm", 100);
+    fallback.dtype = "fp16";
+    fallback.metrics.achieved_tflops = 19;
+    constexpr double launch_us = 56.123456789;
+    add("launch.single_submit", "launch", launch_us);
+    const auto no_coop = make_device_profile(report, device);
+    CHECK(no_coop.measured_fp16_tc_tflops == 0 && no_coop.measured_int8_tc_tflops == 0);
+
+    for (const auto* dtype : {"fp16", "int8"}) {
+        auto& e = add(std::string("gemm.") + dtype + ".512", "gemm", 100);
+        e.dtype = dtype;
+        e.metrics.achieved_tflops = e.dtype == "fp16" ? 12.5 : 25.0;
+        e.metrics.extra_strings["compute_path"] = "tensor_core";
+    }
+    auto profile = make_device_profile(report, device);
+    CHECK(profile.measured_hbm_bw_gbps == 550.75);
+    CHECK(profile.measured_fp16_tc_tflops == 12.5 && profile.measured_int8_tc_tflops == 25.0);
+    CHECK(profile.pcie_h2d_gbps == 33.5 && profile.pcie_d2h_gbps == 22.4);
+    CHECK(std::abs(profile.pcie_latency_us - 4.123456789) < 1e-13);
+    CHECK(profile.launch_floor_us == launch_us);
+    CHECK(profile.host_ram_mb == report.host.ram_mb && profile.vram_total_mb == device.vram_total_mb);
+
+    const auto bench_json = render_bench_report_v1_json(report);
+    const auto bench_number = [&](const char* field) {
+        const auto pos = bench_json.find(std::string("\"") + field + "\"");
+        CHECK(pos != std::string::npos);
+        return std::stod(bench_json.substr(bench_json.find(':', pos) + 1));
+    };
+    CHECK(bench_number("peak_bandwidth_gbps") == profile.measured_hbm_bw_gbps);
+    CHECK(bench_number("peak_tflops_fp16") == profile.measured_fp16_tc_tflops);
+    CHECK(bench_number("peak_tops_int8") == profile.measured_int8_tc_tflops);
+    CHECK(bench_number("pcie_h2d_gbps") == profile.pcie_h2d_gbps);
+    CHECK(bench_number("pcie_d2h_gbps") == profile.pcie_d2h_gbps);
+    CHECK(bench_number("pcie_latency_us") == profile.pcie_latency_us);
+    CHECK(bench_number("launch_floor_us") == profile.launch_floor_us);
+    RunReport reloaded;
+    std::string err;
+    CHECK(load_bench_report_v1_json(bench_json, reloaded, err));
+    CHECK(render_device_profile_v1_json(make_device_profile(reloaded, reloaded.devices.at(0))) ==
+          render_device_profile_v1_json(profile));
+
+    profile.cpu_q4_gemv_gbps = 24;
+    profile.cpu_ddr_bw_gbps = 62;
+    const TempFile file(".json");
+    std::ofstream(file.path, std::ios::binary) << render_device_profile_v1_json(profile);
+    DeviceProfile restored;
+    CHECK(load_device_profile_file(file.path.string(), restored, err));
+    CHECK(restored.backend == BackendKind::Vulkan && restored.device_index == 1 && restored.device_name == device.name);
+    CHECK(render_device_profile_v1_json(restored) == render_device_profile_v1_json(profile));
+}
+
 void test_device_profile_roundtrip() {
     inferpeak::DeviceProfile p;
     p.generated_at = "2026-11-26T00:00:00Z";
@@ -562,6 +650,7 @@ int main() try {
     test_transfer_regression();
     test_bottleneck_classification();
     test_device_profile_peaks();
+    test_vulkan_profile_reduction();
     test_report_and_html_export();
     test_json_roundtrip_and_diff();
     test_device_profile_roundtrip();

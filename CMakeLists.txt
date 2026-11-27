@@ -81,6 +81,7 @@ if(INFERPEAK_ENABLE_VULKAN)
                 src/vulkan/shaders/gemm_fp32.comp
                 src/vulkan/shaders/gemm_fp16_fallback.comp
                 src/vulkan/shaders/gemm_coop_fp16.comp
+                src/vulkan/shaders/gemm_coop_int8.comp
                 src/vulkan/shaders/gemv_q.comp
                 src/vulkan/shaders/gqa_decode.comp
                 src/vulkan/shaders/gated_deltanet.comp

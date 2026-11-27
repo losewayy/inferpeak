@@ -28,7 +28,9 @@ ctest --test-dir build --output-on-failure
 
 Mostly tested on Windows with CUDA (`sm_120`) and Vulkan.
 
-Use `--probe-profile device_profile.json` for standalone CUDA or CPU calibration. Use `--export-profile device_profile.json` to export measurements from the requested benchmark suites. `inferpeak estimate --profile device_profile.json` reads an existing profile.
+Use `--probe-profile device_profile.json` for standalone CUDA, Vulkan, or CPU calibration. For example, `inferpeak --backend vulkan --device 1 --probe-profile device_profile.json` calibrates Vulkan device 1. `--export-profile device_profile.json` uses the same Vulkan measurements as the benchmark report and adds short calibration probes for any omitted suites required by the profile. `inferpeak estimate --profile device_profile.json` reads an existing profile.
+
+Vulkan transfer bandwidth uses one-way staged copies of 64 MiB (or the largest available smaller size). Transfer latency averages the 4 KiB upload and download GPU times, with submit-to-fence timing on queues without usable timestamps. On integrated GPUs, the `pcie_*` fields describe copies through shared system memory. Cooperative matrix throughput is zero when the required types are unavailable, including on the Radeon 610M proprietary driver where the reported support causes a crash.
 
 The CUDA model estimate describes a single-session trunk without speculative decoding. It includes KV page reservations, page tables and persistent decode buffers. Transient prefill scratch and memory already occupied by other processes can further reduce available capacity.
 

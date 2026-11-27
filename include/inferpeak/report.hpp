@@ -11,6 +11,10 @@ bool has_valid_measurement(const BenchmarkEntry& entry);
 bool is_expected_skip(const BenchmarkEntry& entry);
 bool benchmark_run_succeeded(const RunReport& report);
 
+inline constexpr uint64_t kVulkanSmallTransferBytes = 4 * 1024;
+inline constexpr uint64_t kVulkanBulkTransferBytes = 64 * 1024 * 1024;
+RooflineDiagnostic reduce_vulkan_roofline(const RunReport& report, const DeviceInfo& device);
+
 struct GgufMeta;
 struct ModelEstimate;
 

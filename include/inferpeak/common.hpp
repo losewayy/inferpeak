@@ -228,10 +228,12 @@ struct RooflineDiagnostic {
     double measured_peak_bw_gbps = 0.0;
     double measured_peak_tflops_fp16 = 0.0;
     double measured_peak_tflops_fp32 = 0.0;
+    double measured_peak_tops_int8 = 0.0;
     double ridge_point_fp16 = 0.0; // FLOP/byte
     double ridge_point_fp32 = 0.0;
     double dma_startup_latency_us = 0.0;
     double dma_asymp_bw_gbps = 0.0;
+    double dma_d2h_bw_gbps = 0.0;
     double launch_floor_us = 0.0;
     double graph_replay_us = 0.0;
 };

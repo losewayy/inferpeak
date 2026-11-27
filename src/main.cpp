@@ -38,7 +38,7 @@ void print_help() {
               << "  --warmup <N>                      Warmup iterations (default: 5)\n"
               << "  --json <path>                     Export bench_report.v1.json\n"
               << "  --export-profile <path>           Export device_profile.v1 for the selected benchmarked device\n"
-              << "  --probe-profile <path>            Probe a CUDA or CPU profile without running the benchmark suites\n"
+              << "  --probe-profile <path>            Calibrate a CUDA, Vulkan, or CPU device without running full suites\n"
               << "  --md <path>                       Export Markdown report\n"
               << "  --html <path>                     Export self-contained interactive HTML report\n"
               << "  --compare <base.json>             Run and compare against baseline JSON\n"
@@ -266,12 +266,19 @@ int run_profile_probe(const inferpeak::RunOptions& opts) {
         if (device != devices.end()) profile = probe_cuda_profile(*device, host);
     }
 #endif
+#ifdef INFERPEAK_HAS_VULKAN
+    if (profile.measured_hbm_bw_gbps <= 0.0 && opts.run_vulkan &&
+        (!opts.run_cuda || opts.device_index < 0 || opts.vulkan_device_filter >= 0)) {
+        profile = probe_vulkan_profile(opts.vulkan_device_filter, host);
+    }
+#endif
     if (profile.measured_hbm_bw_gbps <= 0.0 && opts.run_cpu && (opts.device_index < 0 || !opts.run_cuda)) {
         profile = probe_cpu_profile(host);
     }
     if (profile.measured_hbm_bw_gbps <= 0.0) {
-        std::cerr << "No CUDA or CPU profile measurement available";
-        if (opts.device_index >= 0) std::cerr << " for device " << opts.device_index;
+        std::cerr << "No profile measurement available for the selected backend(s)";
+        const int selected_index = opts.device_index >= 0 ? opts.device_index : opts.vulkan_device_filter;
+        if (selected_index >= 0) std::cerr << " on device " << selected_index;
         std::cerr << "\n";
         return 2;
     }

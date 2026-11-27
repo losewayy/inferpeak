@@ -127,7 +127,7 @@ void draw_ascii_roofline(const RooflineDiagnostic& r, std::ostream& out) {
     out << "    Roofline Ridge AI: " << fmt_num(r.ridge_point_fp16, 1) << " FLOP/B (FP16)"
         << " / " << fmt_num(r.ridge_point_fp32, 1) << " FLOP/B (FP32)\n";
     out << "    DMA Startup: " << fmt_num(r.dma_startup_latency_us, 2) << " us"
-        << " | Asymp H2D BW: " << fmt_num(r.dma_asymp_bw_gbps, 2) << " GB/s"
+        << " | H2D BW: " << fmt_num(r.dma_asymp_bw_gbps, 2) << " GB/s"
         << " | Launch Floor: " << fmt_num(r.launch_floor_us, 2) << " us";
     if (r.graph_replay_us > 0.0) {
         out << " | Graph/Batch: " << fmt_num(r.graph_replay_us, 2) << " us";
@@ -188,6 +188,73 @@ bool benchmark_run_succeeded(const RunReport& report) {
            });
 }
 
+RooflineDiagnostic reduce_vulkan_roofline(const RunReport& report, const DeviceInfo& device) {
+    RooflineDiagnostic roof;
+    roof.backend = device.backend;
+    roof.device_index = device.index;
+    roof.device_name = device.name;
+    const auto hbm_working_set = std::max<uint64_t>(kVulkanBulkTransferBytes, 4 * device.l2_cache_bytes);
+    struct StagedTransfer {
+        uint64_t bulk_size = 0;
+        double bandwidth = 0.0;
+        double small_us = 0.0;
+    } h2d, d2h;
+    for (const auto& e : report.benchmarks) {
+        if (e.backend != device.backend || e.device_index != device.index || !has_valid_measurement(e)) continue;
+        const double bw = e.metrics.achieved_bandwidth_gbps.value_or(0.0);
+        if (e.suite == "transfer") {
+            const auto size = e.shape.find("bytes");
+            if (size == e.shape.end() || size->second <= 0) continue;
+            const auto bytes = static_cast<uint64_t>(size->second);
+            StagedTransfer* staged = nullptr;
+            if (e.id.find(".transfer.h2d_stage.") != std::string::npos) staged = &h2d;
+            if (e.id.find(".transfer.d2h_stage.") != std::string::npos) staged = &d2h;
+            if (staged) {
+                if (bytes == kVulkanSmallTransferBytes) staged->small_us = e.timing->median;
+                if (bytes > kVulkanSmallTransferBytes && bytes <= kVulkanBulkTransferBytes &&
+                    bytes > staged->bulk_size && std::isfinite(bw) && bw > 0.0) {
+                    staged->bulk_size = bytes;
+                    staged->bandwidth = bw;
+                }
+            } else if (e.id.find(".transfer.vram_d2d.") != std::string::npos && bytes >= kVulkanBulkTransferBytes &&
+                       bytes >= 2 * device.l2_cache_bytes && std::isfinite(bw)) {
+                roof.measured_peak_bw_gbps = std::max(roof.measured_peak_bw_gbps, bw);
+            }
+        } else if (e.suite == "cache") {
+            const auto ws = e.shape.find("working_set_bytes");
+            if (ws != e.shape.end() && ws->second > 0 && static_cast<uint64_t>(ws->second) >= hbm_working_set &&
+                std::isfinite(bw)) {
+                roof.measured_peak_bw_gbps = std::max(roof.measured_peak_bw_gbps, bw);
+            }
+        } else if (e.suite == "gemm") {
+            const double throughput = e.metrics.achieved_tflops.value_or(0.0);
+            if (!std::isfinite(throughput)) continue;
+            const auto path = e.metrics.extra_strings.find("compute_path");
+            const bool coop = path != e.metrics.extra_strings.end() && path->second == "tensor_core";
+            if (e.dtype == "fp32") {
+                roof.measured_peak_tflops_fp32 = std::max(roof.measured_peak_tflops_fp32, throughput);
+            } else if (coop && e.dtype == "fp16") {
+                roof.measured_peak_tflops_fp16 = std::max(roof.measured_peak_tflops_fp16, throughput);
+            } else if (coop && e.dtype == "int8") {
+                roof.measured_peak_tops_int8 = std::max(roof.measured_peak_tops_int8, throughput);
+            }
+        } else if (e.suite == "launch") {
+            if (e.id.ends_with(".launch.single_submit")) roof.launch_floor_us = e.timing->median;
+            if (e.id.ends_with(".launch.cmdbuf_500_barrier")) roof.graph_replay_us = e.timing->median;
+        }
+    }
+    roof.dma_asymp_bw_gbps = h2d.bandwidth;
+    roof.dma_d2h_bw_gbps = d2h.bandwidth;
+    if (h2d.small_us > 0.0 && d2h.small_us > 0.0) {
+        roof.dma_startup_latency_us = (h2d.small_us + d2h.small_us) / 2.0;
+    }
+    if (roof.measured_peak_bw_gbps > 0.0) {
+        roof.ridge_point_fp16 = roof.measured_peak_tflops_fp16 * 1000.0 / roof.measured_peak_bw_gbps;
+        roof.ridge_point_fp32 = roof.measured_peak_tflops_fp32 * 1000.0 / roof.measured_peak_bw_gbps;
+    }
+    return roof;
+}
+
 DeviceProfile make_device_profile(const RunReport& report, const DeviceInfo& device) {
     DeviceProfile profile;
     profile.generated_at = report.generated_at;
@@ -200,15 +267,27 @@ DeviceProfile make_device_profile(const RunReport& report, const DeviceInfo& dev
     profile.vram_total_mb = device.vram_total_mb;
     profile.host_ram_mb = report.host.ram_mb;
     profile.reported_l2_bytes = device.l2_cache_bytes;
-    const auto peaks = measure_device_peaks(report, device);
-    profile.measured_hbm_bw_gbps = peaks.bandwidth_gbps;
-    profile.measured_fp16_tc_tflops = peaks.fp16_tflops;
-    profile.measured_int8_tc_tflops = peaks.int8_tops;
-    for (const auto& roof : report.rooflines) {
-        if (roof.backend != device.backend || roof.device_index != device.index) continue;
+    if (device.backend == BackendKind::Vulkan) {
+        const auto roof = reduce_vulkan_roofline(report, device);
+        profile.measured_hbm_bw_gbps = roof.measured_peak_bw_gbps;
+        profile.measured_fp16_tc_tflops = roof.measured_peak_tflops_fp16;
+        profile.measured_int8_tc_tflops = roof.measured_peak_tops_int8;
+        profile.pcie_h2d_gbps = roof.dma_asymp_bw_gbps;
+        profile.pcie_d2h_gbps = roof.dma_d2h_bw_gbps;
+        profile.pcie_latency_us = roof.dma_startup_latency_us;
         profile.launch_floor_us = roof.launch_floor_us;
         profile.graph_replay_us = roof.graph_replay_us;
-        if (device.backend == BackendKind::Cpu) profile.measured_fp32_tflops = roof.measured_peak_tflops_fp32;
+    } else {
+        const auto peaks = measure_device_peaks(report, device);
+        profile.measured_hbm_bw_gbps = peaks.bandwidth_gbps;
+        profile.measured_fp16_tc_tflops = peaks.fp16_tflops;
+        profile.measured_int8_tc_tflops = peaks.int8_tops;
+        for (const auto& roof : report.rooflines) {
+            if (roof.backend != device.backend || roof.device_index != device.index) continue;
+            profile.launch_floor_us = roof.launch_floor_us;
+            profile.graph_replay_us = roof.graph_replay_us;
+            if (device.backend == BackendKind::Cpu) profile.measured_fp32_tflops = roof.measured_peak_tflops_fp32;
+        }
     }
     profile.recommend_cuda_graph = device.backend == BackendKind::Cuda && profile.graph_replay_us > 0 &&
                                    profile.launch_floor_us > profile.graph_replay_us * 1.5;
@@ -511,7 +590,7 @@ std::string render_markdown_report(const RunReport& report) {
 
     if (!report.rooflines.empty()) {
         oss << "\n## Roofline Diagnostics\n\n";
-        oss << "| Device | Peak BW (GB/s) | Peak FP16 (TF) | Peak FP32 (TF) | Ridge AI (FP16) | DMA t0 (us) | Asymp H2D (GB/s) | Launch Floor (us) |\n";
+        oss << "| Device | Peak BW (GB/s) | Peak FP16 (TF) | Peak FP32 (TF) | Ridge AI (FP16) | DMA t0 (us) | H2D BW (GB/s) | Launch Floor (us) |\n";
         oss << "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
         for (const auto& r : report.rooflines) {
             oss << "| " << to_string(r.backend) << ":" << r.device_index << " " << r.device_name
@@ -582,7 +661,11 @@ std::string render_bench_report_v1_json(const RunReport& report) {
     oss << "    \"devices\": [\n";
     for (size_t i = 0; i < report.devices.size(); ++i) {
         const auto& d = report.devices[i];
-        const auto peaks = measure_device_peaks(report, d);
+        const auto vulkan = d.backend == BackendKind::Vulkan;
+        const auto roof = vulkan ? reduce_vulkan_roofline(report, d) : RooflineDiagnostic{};
+        const auto peaks = vulkan ? DevicePeaks{roof.measured_peak_bw_gbps, roof.measured_peak_tflops_fp16,
+                                                roof.measured_peak_tops_int8}
+                                  : measure_device_peaks(report, d);
         oss << "      {\n";
         oss << "        \"index\": " << d.index << ",\n";
         if (!d.device_uuid.empty()) oss << "        \"device_uuid\": \"" << json_escape(d.device_uuid) << "\",\n";
@@ -600,6 +683,12 @@ std::string render_bench_report_v1_json(const RunReport& report) {
         oss << "        \"peak_tflops_fp16\": "; write_json_num(oss, peaks.fp16_tflops, full_precision); oss << ",\n";
         oss << "        \"peak_tops_int8\": "; write_json_num(oss, peaks.int8_tops, full_precision); oss << ",\n";
         oss << "        \"peak_bandwidth_gbps\": "; write_json_num(oss, peaks.bandwidth_gbps, full_precision); oss << ",\n";
+        if (vulkan) {
+            oss << "        \"pcie_h2d_gbps\": "; write_json_num(oss, roof.dma_asymp_bw_gbps, full_precision); oss << ",\n";
+            oss << "        \"pcie_d2h_gbps\": "; write_json_num(oss, roof.dma_d2h_bw_gbps, full_precision); oss << ",\n";
+            oss << "        \"pcie_latency_us\": "; write_json_num(oss, roof.dma_startup_latency_us, full_precision); oss << ",\n";
+            oss << "        \"launch_floor_us\": "; write_json_num(oss, roof.launch_floor_us, full_precision); oss << ",\n";
+        }
         oss << "        \"rebar_host_visible_vram\": " << (d.rebar_host_visible_vram ? "true" : "false") << "\n";
         oss << "      }" << (i + 1 < report.devices.size() ? "," : "") << "\n";
     }
@@ -661,7 +750,9 @@ std::string render_bench_report_v1_json(const RunReport& report) {
             oss << "      \"timing\": {\n";
             oss << "        \"unit\": \"" << json_escape(t.unit) << "\",\n";
             oss << "        \"samples_count\": " << t.samples_count << ",\n";
-            oss << "        \"median\": "; write_json_num(oss, t.median); oss << ",\n";
+            oss << "        \"median\": ";
+            write_json_num(oss, t.median, b.backend == BackendKind::Vulkan ? full_precision : 6);
+            oss << ",\n";
             oss << "        \"iqr\": "; write_json_num(oss, t.iqr); oss << ",\n";
             oss << "        \"p95\": "; write_json_num(oss, t.p95); oss << ",\n";
             oss << "        \"p99\": "; write_json_num(oss, t.p99); oss << ",\n";
