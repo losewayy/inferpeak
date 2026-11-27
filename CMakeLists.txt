@@ -16,11 +16,16 @@ else()
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra>)
 endif()
 
-# Detect AVX2/FMA flags for CPU backend
-if(MSVC)
-    set(INFERPEAK_CPU_ARCH_FLAGS /arch:AVX2)
-else()
-    set(INFERPEAK_CPU_ARCH_FLAGS -mavx2 -mfma -mf16c)
+set(INFERPEAK_CPU_SOURCES src/cpu/cpu_backend.cpp)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|[iI][3-6]86|x86)$")
+    set(INFERPEAK_CPU_AVX2_SOURCE src/cpu/cpu_simd_avx2.cpp)
+    list(APPEND INFERPEAK_CPU_SOURCES ${INFERPEAK_CPU_AVX2_SOURCE})
+    if(MSVC)
+        set_source_files_properties(${INFERPEAK_CPU_AVX2_SOURCE} PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+    else()
+        set_source_files_properties(${INFERPEAK_CPU_AVX2_SOURCE} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    endif()
+    set(INFERPEAK_CPU_DEFS INFERPEAK_HAVE_AVX2=1)
 endif()
 
 set(INFERPEAK_SOURCES
@@ -32,7 +37,7 @@ set(INFERPEAK_SOURCES
     src/html_report.cpp
     src/diff.cpp
     src/nvml_loader.cpp
-    src/cpu/cpu_backend.cpp
+    ${INFERPEAK_CPU_SOURCES}
 )
 
 set(INFERPEAK_LIBS "")
@@ -40,12 +45,12 @@ set(INFERPEAK_DEFS "")
 
 # Optional CUDA Backend
 if(INFERPEAK_ENABLE_CUDA)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES native)
+    endif()
     include(CheckLanguage)
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
-        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-            set(CMAKE_CUDA_ARCHITECTURES "89;120")
-        endif()
         enable_language(CUDA)
         find_package(CUDAToolkit REQUIRED)
         set(CMAKE_CUDA_STANDARD 20)
@@ -97,21 +102,20 @@ if(INFERPEAK_ENABLE_VULKAN)
 endif()
 
 add_executable(inferpeak ${INFERPEAK_SOURCES})
+if(MINGW)
+    target_link_options(inferpeak PRIVATE -municode)
+endif()
 target_include_directories(inferpeak PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
-target_compile_definitions(inferpeak PRIVATE ${INFERPEAK_DEFS})
+target_compile_definitions(inferpeak PRIVATE ${INFERPEAK_DEFS} ${INFERPEAK_CPU_DEFS})
 target_link_libraries(inferpeak PRIVATE ${INFERPEAK_LIBS})
 
 if(TARGET inferpeak_shaders)
     add_dependencies(inferpeak inferpeak_shaders)
 endif()
-
-set_source_files_properties(src/cpu/cpu_backend.cpp PROPERTIES
-    COMPILE_OPTIONS "${INFERPEAK_CPU_ARCH_FLAGS}"
-)
 
 if(INFERPEAK_BUILD_TESTS)
     enable_testing()
@@ -124,14 +128,12 @@ if(INFERPEAK_BUILD_TESTS)
         src/html_report.cpp
         src/diff.cpp
         src/nvml_loader.cpp
-        src/cpu/cpu_backend.cpp
+        ${INFERPEAK_CPU_SOURCES}
     )
     target_include_directories(inferpeak_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
-    set_source_files_properties(src/cpu/cpu_backend.cpp PROPERTIES
-        COMPILE_OPTIONS "${INFERPEAK_CPU_ARCH_FLAGS}"
-    )
+    target_compile_definitions(inferpeak_tests PRIVATE ${INFERPEAK_CPU_DEFS})
     add_test(NAME inferpeak_unit_tests COMMAND inferpeak_tests)
 endif()

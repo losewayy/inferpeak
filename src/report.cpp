@@ -98,6 +98,8 @@ DevicePeaks measure_device_peaks(const RunReport& report, const DeviceInfo& devi
             }
         }
         const double tf = e.metrics.achieved_tflops.value_or(0.0);
+        const auto compute_path = e.metrics.extra_strings.find("compute_path");
+        if (compute_path == e.metrics.extra_strings.end() || compute_path->second != "tensor_core") continue;
         if ((e.suite == "gemm" && e.dtype == "fp16") || (e.suite == "llm" && e.dtype == "fp16_tc")) {
             peaks.fp16_tflops = std::max(peaks.fp16_tflops, tf);
         } else if ((e.suite == "gemm" && e.dtype == "int8") || (e.suite == "llm" && e.dtype == "int8_tc")) {
@@ -177,6 +179,13 @@ bool has_valid_measurement(const BenchmarkEntry& entry) {
 
 bool is_expected_skip(const BenchmarkEntry& entry) {
     return entry.status == "skip" && entry.expected_skip && !entry.notes.empty();
+}
+
+bool benchmark_run_succeeded(const RunReport& report) {
+    return std::any_of(report.benchmarks.begin(), report.benchmarks.end(), has_valid_measurement) &&
+           std::all_of(report.benchmarks.begin(), report.benchmarks.end(), [](const auto& entry) {
+               return has_valid_measurement(entry) || is_expected_skip(entry);
+           });
 }
 
 DeviceProfile make_device_profile(const RunReport& report, const DeviceInfo& device) {
@@ -328,6 +337,8 @@ void print_model_estimate(const GgufMeta& model, const DeviceProfile& profile,
     out << "KV cache       " << fmt_num(e.kv_cache_bytes / mib, 2) << " MiB at " << e.context
         << " tokens (" << to_string(e.kv_type) << ")\n";
     if (e.ssm_cache_bytes) out << "SSM cache      " << fmt_num(e.ssm_cache_bytes / mib, 2) << " MiB\n";
+    out << "Mandatory      " << fmt_num(e.mandatory_resident_bytes / mib, 2) << " MiB (includes "
+        << fmt_num(e.session_overhead_bytes / mib, 2) << " MiB session overhead)\n";
     out << "Residency      " << fmt_num(e.total_bytes / mib, 2) << " / " << fmt_num(profile.vram_total_mb, 2)
         << " MiB " << (profile.backend == BackendKind::Cpu ? "RAM" : "VRAM")
         << " (" << e.placement << ")\n";
@@ -361,7 +372,13 @@ std::string render_model_estimate_json(const GgufMeta& model, const DeviceProfil
         out << '"' << json_escape(type) << "\": " << bytes;
     }
     out << "},\n  \"kv_cache_bytes\": " << e.kv_cache_bytes << ",\n"
+        << "  \"kv_reserved_bytes\": " << e.kv_reserved_bytes << ",\n"
         << "  \"ssm_cache_bytes\": " << e.ssm_cache_bytes << ",\n"
+        << "  \"trunk_layers\": " << e.trunk_layers << ",\n"
+        << "  \"kv_owner_layers\": " << e.kv_owner_layers << ",\n"
+        << "  \"trunk_weight_bytes\": " << e.trunk_weight_bytes << ",\n"
+        << "  \"session_overhead_bytes\": " << e.session_overhead_bytes << ",\n"
+        << "  \"mandatory_resident_bytes\": " << e.mandatory_resident_bytes << ",\n"
         << "  \"total_bytes\": " << e.total_bytes << ",\n"
         << "  \"vram_total_mb\": " << profile.vram_total_mb << ",\n"
         << "  \"fits_vram\": " << (e.fits_vram ? "true" : "false") << ",\n"

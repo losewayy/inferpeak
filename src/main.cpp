@@ -15,6 +15,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -35,7 +38,7 @@ void print_help() {
               << "  --warmup <N>                      Warmup iterations (default: 5)\n"
               << "  --json <path>                     Export bench_report.v1.json\n"
               << "  --export-profile <path>           Export device_profile.v1 for the selected benchmarked device\n"
-              << "  --profile <path>                  Probe a CUDA or CPU profile without running the benchmark suites\n"
+              << "  --probe-profile <path>            Probe a CUDA or CPU profile without running the benchmark suites\n"
               << "  --md <path>                       Export Markdown report\n"
               << "  --html <path>                     Export self-contained interactive HTML report\n"
               << "  --compare <base.json>             Run and compare against baseline JSON\n"
@@ -131,8 +134,8 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
             const char* v = need_val("--export-profile");
             if (!v) return false;
             opts.out_profile = v;
-        } else if (arg == "--profile") {
-            const char* v = need_val("--profile");
+        } else if (arg == "--probe-profile" || arg == "--profile") {
+            const char* v = need_val(arg.c_str());
             if (!v) return false;
             opts.out_probe_profile = v;
         } else if (arg == "--md") {
@@ -177,7 +180,7 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
 }
 
 bool write_text_file(const std::string& path, const std::string& content) {
-    std::ofstream f(path, std::ios::binary);
+    std::ofstream f(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
     if (!f) return false;
     f << content;
     return static_cast<bool>(f);
@@ -217,8 +220,11 @@ int run_estimate(int argc, char** argv) {
         if (model_path.empty()) throw std::runtime_error("estimate requires --gguf <path>");
         if (!json_path.empty()) {
             std::error_code ec;
-            if (std::filesystem::equivalent(json_path, model_path, ec) ||
-                (!profile_path.empty() && std::filesystem::equivalent(json_path, profile_path, ec))) {
+            const auto output = std::filesystem::path(std::u8string(json_path.begin(), json_path.end()));
+            const auto model_file = std::filesystem::path(std::u8string(model_path.begin(), model_path.end()));
+            const auto profile_file = std::filesystem::path(std::u8string(profile_path.begin(), profile_path.end()));
+            if (std::filesystem::equivalent(output, model_file, ec) ||
+                (!profile_path.empty() && std::filesystem::equivalent(output, profile_file, ec))) {
                 throw std::runtime_error("--json must use a separate output file");
             }
         }
@@ -279,7 +285,7 @@ int run_profile_probe(const inferpeak::RunOptions& opts) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+static int run_main(int argc, char** argv) {
     using inferpeak::BackendKind;
     using inferpeak::SuiteKind;
     if (argc > 1 && std::string_view(argv[1]) == "estimate") return run_estimate(argc, argv);
@@ -483,8 +489,7 @@ int main(int argc, char** argv) {
     };
     const bool has_measurements = std::any_of(report.benchmarks.begin(), report.benchmarks.end(),
                                               inferpeak::has_valid_measurement);
-    const bool has_failures = std::any_of(report.benchmarks.begin(), report.benchmarks.end(),
-                                         [](const auto& entry) { return entry.status == "fail"; });
+    const bool run_succeeded = inferpeak::benchmark_run_succeeded(report);
 
     if (nvml.is_available()) {
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -532,7 +537,7 @@ int main(int argc, char** argv) {
         std::cerr << "No valid benchmark measurements were produced\n";
         return 2;
     }
-    if (!opts.out_profile.empty() && !has_failures) {
+    if (!opts.out_profile.empty() && run_succeeded) {
         const auto selected_backend = opts.run_cuda ? BackendKind::Cuda :
                                       opts.run_vulkan ? BackendKind::Vulkan : BackendKind::Cpu;
         const auto device = std::find_if(report.devices.begin(), report.devices.end(), [&](const auto& dev) {
@@ -556,5 +561,26 @@ int main(int argc, char** argv) {
         }
         std::cout << "Wrote device profile for " << profile.device_name << " to " << opts.out_profile << "\n";
     }
-    return has_failures ? 2 : 0;
+    return run_succeeded ? 0 : 2;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+    std::vector<std::string> utf8;
+    utf8.reserve(argc);
+    for (int i = 0; i < argc; ++i) {
+        const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[i], -1, nullptr, 0, nullptr, nullptr);
+        if (!size) return 2;
+        auto& argument = utf8.emplace_back(static_cast<size_t>(size), '\0');
+        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[i], -1, argument.data(), size, nullptr, nullptr)) {
+            return 2;
+        }
+    }
+    std::vector<char*> args;
+    args.reserve(utf8.size());
+    for (auto& argument : utf8) args.push_back(argument.data());
+    return run_main(argc, args.data());
+}
+#else
+int main(int argc, char** argv) { return run_main(argc, argv); }
+#endif

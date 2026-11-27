@@ -1,4 +1,5 @@
 #include "inferpeak/backend.hpp"
+#include "cpu_simd.hpp"
 #include "inferpeak/report.hpp"
 #include "inferpeak/stats.hpp"
 
@@ -15,15 +16,18 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#include <intrin.h>
 #else
 #include <unistd.h>
 #endif
 
-#if defined(__AVX2__) || (defined(_MSC_VER) && defined(__AVX2__))
-#include <immintrin.h>
-#define INFERPEAK_CPU_AVX2 1
+#ifdef INFERPEAK_HAVE_AVX2
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <cpuid.h>
 #endif
+#endif
+
 
 namespace inferpeak {
 namespace {
@@ -111,9 +115,6 @@ private:
 };
 
 static inline float fp16_to_fp32(uint16_t h) {
-#ifdef INFERPEAK_CPU_AVX2
-    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
-#else
     uint32_t sign = (h & 0x8000u) << 16;
     uint32_t exp = (h & 0x7C00u) >> 10;
     uint32_t mant = (h & 0x03FFu);
@@ -134,13 +135,9 @@ static inline float fp16_to_fp32(uint16_t h) {
     float out;
     std::memcpy(&out, &f, sizeof(out));
     return out;
-#endif
 }
 
 static inline uint16_t fp32_to_fp16(float v) {
-#ifdef INFERPEAK_CPU_AVX2
-    return static_cast<uint16_t>(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(v), _MM_FROUND_TO_NEAREST_INT)));
-#else
     uint32_t x;
     std::memcpy(&x, &v, sizeof(x));
     uint16_t sign = static_cast<uint16_t>((x >> 16) & 0x8000u);
@@ -149,7 +146,6 @@ static inline uint16_t fp32_to_fp16(float v) {
     if (exp <= 0) return sign;
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
     return static_cast<uint16_t>(sign | (exp << 10) | (mant >> 13));
-#endif
 }
 
 void parallel_memcpy(ThreadPool& pool, uint8_t* dst, const uint8_t* src, size_t bytes) {
@@ -161,34 +157,11 @@ void parallel_memcpy(ThreadPool& pool, uint8_t* dst, const uint8_t* src, size_t 
     });
 }
 
-struct Q4Block {
-    uint16_t scale;
-    uint8_t quants[16];
-};
-static_assert(sizeof(Q4Block) == 18);
+} // namespace
 
-float q4_dot(const Q4Block* weights, const int8_t* input, size_t blocks) {
-#ifdef INFERPEAK_CPU_AVX2
-    const auto mask = _mm_set1_epi8(15);
-    const auto offset = _mm_set1_epi8(8);
-    const auto ones = _mm256_set1_epi16(1);
-    auto sum = _mm256_setzero_ps();
-    for (size_t b = 0; b < blocks; ++b) {
-        const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weights[b].quants));
-        const auto lo = _mm_sub_epi8(_mm_and_si128(packed, mask), offset);
-        const auto hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), mask), offset);
-        const auto q = _mm256_set_m128i(hi, lo);
-        const auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input + b * 32));
-        const auto pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(x, q));
-        const auto dot = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
-        sum = _mm256_fmadd_ps(dot, _mm256_set1_ps(fp16_to_fp32(weights[b].scale)), sum);
-    }
-    float lanes[8];
-    _mm256_storeu_ps(lanes, sum);
-    float result = 0.0f;
-    for (const auto lane : lanes) result += lane;
-    return result;
-#else
+namespace cpu {
+
+float q4_dot_scalar(const Q4Block* weights, const int8_t* input, size_t blocks) {
     float result = 0.0f;
     for (size_t b = 0; b < blocks; ++b) {
         int dot = 0;
@@ -200,8 +173,11 @@ float q4_dot(const Q4Block* weights, const int8_t* input, size_t blocks) {
         result += fp16_to_fp32(weights[b].scale) * dot;
     }
     return result;
-#endif
 }
+
+} // namespace cpu
+
+namespace {
 
 std::string format_bytes_label(uint64_t b) {
     if (b >= 1024ULL * 1024ULL) return std::to_string(b / (1024ULL * 1024ULL)) + "MB";
@@ -217,7 +193,13 @@ HostInfo probe_host_info() {
 #else
     h.os = "Linux";
 #endif
+#if defined(_M_ARM64) || defined(__aarch64__)
+    h.arch = "aarch64";
+#elif defined(_M_IX86) || defined(__i386__)
+    h.arch = "x86";
+#else
     h.arch = "x86_64";
+#endif
     unsigned int tc = std::thread::hardware_concurrency();
     h.cpu_cores = tc > 0 ? static_cast<int>(tc) : 1;
 
@@ -228,49 +210,57 @@ HostInfo probe_host_info() {
         h.ram_mb = static_cast<double>(mem.ullTotalPhys) / (1024.0 * 1024.0);
     }
 
-    int info[4] = {};
-    __cpuid(info, 0);
-    int max_leaf = info[0];
-
-    char brand[64] = {};
-    __cpuid(info, 0x80000000);
-    if (static_cast<unsigned int>(info[0]) >= 0x80000004u) {
-        __cpuid(reinterpret_cast<int*>(brand), 0x80000002);
-        __cpuid(reinterpret_cast<int*>(brand + 16), 0x80000003);
-        __cpuid(reinterpret_cast<int*>(brand + 32), 0x80000004);
-        std::string s(brand);
-        auto pos = s.find_first_not_of(' ');
-        if (pos != std::string::npos) s = s.substr(pos);
-        while (!s.empty() && s.back() == ' ') s.pop_back();
-        h.cpu_model = s;
-    } else {
-        h.cpu_model = "x86_64 CPU";
-    }
-
-    if (max_leaf >= 7) {
-        int info1[4] = {};
-        __cpuid(info1, 1);
-        bool osxsave = (info1[2] & (1 << 27)) != 0;
-        bool avx = (info1[2] & (1 << 28)) != 0;
-        bool fma = (info1[2] & (1 << 12)) != 0;
-        int info7[4] = {};
-        __cpuidex(info7, 7, 0);
-        if (osxsave && avx) {
-            unsigned long long xcr0 = _xgetbv(0);
-            if ((xcr0 & 0x6ULL) == 0x6ULL) {
-                h.avx2 = (info7[1] & (1 << 5)) != 0;
-                h.fma = fma;
-                if ((xcr0 & 0xE0ULL) == 0xE0ULL) {
-                    h.avx512 = (info7[1] & (1 << 16)) != 0;
-                }
-            }
-        }
-    }
 #else
-    h.cpu_model = "x86_64 CPU";
     const auto pages = sysconf(_SC_PHYS_PAGES);
     const auto page_size = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page_size > 0) h.ram_mb = static_cast<double>(pages) * page_size / (1024.0 * 1024.0);
+#endif
+    h.cpu_model = h.arch + " CPU";
+#ifdef INFERPEAK_HAVE_AVX2
+    auto cpuid = [](uint32_t leaf, uint32_t (&info)[4]) {
+#ifdef _MSC_VER
+        int regs[4];
+        __cpuidex(regs, static_cast<int>(leaf), 0);
+        std::memcpy(info, regs, sizeof(regs));
+#else
+        __cpuid_count(leaf, 0, info[0], info[1], info[2], info[3]);
+#endif
+    };
+    uint32_t info[4]{};
+    cpuid(0, info);
+    const auto max_leaf = info[0];
+    cpuid(0x80000000u, info);
+    if (info[0] >= 0x80000004u) {
+        char brand[49]{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            cpuid(0x80000002u + i, info);
+            std::memcpy(brand + i * 16, info, 16);
+        }
+        std::string name(brand);
+        const auto start = name.find_first_not_of(' ');
+        if (start != std::string::npos) h.cpu_model = name.substr(start, name.find_last_not_of(' ') - start + 1);
+    }
+    if (max_leaf >= 7) {
+        cpuid(1, info);
+        const auto flags = info[2];
+        constexpr uint32_t avx_os = (1u << 27) | (1u << 28);
+        if ((flags & avx_os) == avx_os) {
+#ifdef _MSC_VER
+            const uint64_t xcr0 = _xgetbv(0);
+#else
+            uint32_t low, high;
+            __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+            const auto xcr0 = low;
+#endif
+            if ((xcr0 & 0x6) == 0x6) {
+                cpuid(7, info);
+                h.avx2 = (info[1] & (1u << 5)) != 0;
+                h.fma = (flags & (1u << 12)) != 0;
+                h.f16c = (flags & (1u << 29)) != 0;
+                h.avx512 = (xcr0 & 0xE0) == 0xE0 && (info[1] & (1u << 16)) != 0;
+            }
+        }
+    }
 #endif
     return h;
 }
@@ -283,13 +273,13 @@ std::vector<DeviceInfo> discover_cpu_devices(const HostInfo& host) {
     d.vendor = "Host";
     d.driver_version = host.os;
     d.runtime_version = "C++20 std::thread";
-    d.compute_capability = host.avx512 ? "AVX512" : (host.avx2 ? "AVX2+FMA" : "Scalar");
+    d.compute_capability = cpu::can_use_avx2(host) ? "AVX2+FMA" : "Scalar";
     d.l2_cache_bytes = 16ULL * 1024ULL * 1024ULL; // L3/LLC conservative probe baseline
     d.vram_total_mb = host.ram_mb;
     d.sm_count = host.cpu_cores;
-    d.subgroup_size = host.avx2 ? 8 : 1;
+    d.subgroup_size = cpu::can_use_avx2(host) ? 8 : 1;
     // Rough theoretical: cores * 2 FMA units * 8 FP32 * 4 GHz
-    d.peak_tflops_fp32 = static_cast<double>(host.cpu_cores) * (host.avx2 ? 0.064 : 0.008);
+    d.peak_tflops_fp32 = static_cast<double>(host.cpu_cores) * (cpu::can_use_avx2(host) ? 0.064 : 0.008);
     d.peak_tflops_fp16 = d.peak_tflops_fp32;
     d.peak_bandwidth_gbps = 50.0;
     return {d};
@@ -299,6 +289,7 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
     unsigned int threads = static_cast<unsigned int>(std::max(1, host.cpu_cores));
     // Keep CPU worker count capped slightly below system saturation if quick, or use up to 16/32 threads cleanly
     ThreadPool pool(threads);
+    [[maybe_unused]] const bool use_avx2 = cpu::can_use_avx2(host);
     const int warmup = opts.warmup_iters;
     const int iters = opts.measured_iters;
 
@@ -407,22 +398,11 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
                     size_t end = (tid + 1 == nt) ? elems : (beg + per);
                     float local_sum = 0.0f;
                     for (int r = 0; r < pass_reps; ++r) {
-#ifdef INFERPEAK_CPU_AVX2
-                        __m256 v0 = _mm256_setzero_ps();
-                        __m256 v1 = _mm256_setzero_ps();
-                        size_t i = beg;
-                        for (; i + 16 <= end; i += 16) {
-                            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(buf.data() + i));
-                            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(buf.data() + i + 8));
-                        }
-                        v0 = _mm256_add_ps(v0, v1);
-                        float tmp[8];
-                        _mm256_storeu_ps(tmp, v0);
-                        for (int k = 0; k < 8; ++k) local_sum += tmp[k];
-                        for (; i < end; ++i) local_sum += buf[i];
-#else
-                        for (size_t i = beg; i < end; ++i) local_sum += buf[i];
+#ifdef INFERPEAK_HAVE_AVX2
+                        if (use_avx2) local_sum += cpu::sum_avx2(buf.data() + beg, end - beg);
+                        else
 #endif
+                            for (size_t i = beg; i < end; ++i) local_sum += buf[i];
                     }
                     if (local_sum > 1e30f) fp_sink = local_sum;
                 });
@@ -528,37 +508,9 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
                         int m0 = mb * 4;
                         int m_lim = std::min(4, cfg.M - m0);
                         for (int n0 = 0; n0 < cfg.N; n0 += 16) {
-#ifdef INFERPEAK_CPU_AVX2
-                            if (m_lim == 4 && n0 + 16 <= cfg.N) {
-                                __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
-                                __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
-                                __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
-                                __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
-                                const float* a0 = A.data() + static_cast<size_t>(m0) * cfg.K;
-                                const float* a1 = a0 + cfg.K;
-                                const float* a2 = a1 + cfg.K;
-                                const float* a3 = a2 + cfg.K;
-                                for (int k = 0; k < cfg.K; ++k) {
-                                    const float* bp = B.data() + static_cast<size_t>(k) * cfg.N + n0;
-                                    __m256 b0 = _mm256_loadu_ps(bp);
-                                    __m256 b1 = _mm256_loadu_ps(bp + 8);
-                                    c00 = _mm256_fmadd_ps(_mm256_broadcast_ss(a0 + k), b0, c00);
-                                    c01 = _mm256_fmadd_ps(_mm256_broadcast_ss(a0 + k), b1, c01);
-                                    c10 = _mm256_fmadd_ps(_mm256_broadcast_ss(a1 + k), b0, c10);
-                                    c11 = _mm256_fmadd_ps(_mm256_broadcast_ss(a1 + k), b1, c11);
-                                    c20 = _mm256_fmadd_ps(_mm256_broadcast_ss(a2 + k), b0, c20);
-                                    c21 = _mm256_fmadd_ps(_mm256_broadcast_ss(a2 + k), b1, c21);
-                                    c30 = _mm256_fmadd_ps(_mm256_broadcast_ss(a3 + k), b0, c30);
-                                    c31 = _mm256_fmadd_ps(_mm256_broadcast_ss(a3 + k), b1, c31);
-                                }
-                                _mm256_storeu_ps(C.data() + static_cast<size_t>(m0) * cfg.N + n0, c00);
-                                _mm256_storeu_ps(C.data() + static_cast<size_t>(m0) * cfg.N + n0 + 8, c01);
-                                _mm256_storeu_ps(C.data() + static_cast<size_t>(m0 + 1) * cfg.N + n0, c10);
-                                _mm256_storeu_ps(C.data() + static_cast<size_t>(m0 + 1) * cfg.N + n0 + 8, c11);
-                                _mm256_storeu_ps(C.data() + static_cast<size_t>(m0 + 2) * cfg.N + n0, c20);
-                                _mm256_storeu_ps(C.data() + static_cast<size_t>(m0 + 2) * cfg.N + n0 + 8, c21);
-                                _mm256_storeu_ps(C.data() + static_cast<size_t>(m0 + 3) * cfg.N + n0, c30);
-                                _mm256_storeu_ps(C.data() + static_cast<size_t>(m0 + 3) * cfg.N + n0 + 8, c31);
+#ifdef INFERPEAK_HAVE_AVX2
+                            if (use_avx2 && m_lim == 4 && n0 + 16 <= cfg.N) {
+                                cpu::gemm_tile_avx2(A.data(), B.data(), C.data(), cfg.N, cfg.K, m0, n0);
                                 continue;
                             }
 #endif
@@ -638,20 +590,11 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
                             for (int m = 0; m < M; ++m) {
                                 const float* xp = X.data() + static_cast<size_t>(m) * g.K;
                                 float acc = 0.0f;
-#ifdef INFERPEAK_CPU_AVX2
-                                __m256 vacc = _mm256_setzero_ps();
-                                for (int k = 0; k < g.K; k += 8) {
-                                    __m128i wh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp + k));
-                                    __m256 wf = _mm256_cvtph_ps(wh);
-                                    __m256 xf = _mm256_loadu_ps(xp + k);
-                                    vacc = _mm256_fmadd_ps(wf, xf, vacc);
-                                }
-                                float tmp[8];
-                                _mm256_storeu_ps(tmp, vacc);
-                                for (int i = 0; i < 8; ++i) acc += tmp[i];
-#else
-                                for (int k = 0; k < g.K; ++k) acc += fp16_to_fp32(wp[k]) * xp[k];
+#ifdef INFERPEAK_HAVE_AVX2
+                                if (use_avx2) acc = cpu::fp16_dot_avx2(wp, xp, g.K);
+                                else
 #endif
+                                    for (int k = 0; k < g.K; ++k) acc += fp16_to_fp32(wp[k]) * xp[k];
                                 Y_fp16[static_cast<size_t>(m) * g.N + n] = acc;
                             }
                         }
@@ -671,27 +614,18 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
                             for (int m = 0; m < M; ++m) {
                                 const float* xp = X.data() + static_cast<size_t>(m) * g.K;
                                 float acc = 0.0f;
-                                for (int b = 0; b < blocks_k; ++b) {
-                                    float d = fp16_to_fp32(sp[b]);
-                                    float bsum = 0.0f;
-                                    const int8_t* qblk = qp + b * 32;
-                                    const float* xblk = xp + b * 32;
-#ifdef INFERPEAK_CPU_AVX2
-                                    __m256 vacc = _mm256_setzero_ps();
-                                    for (int k = 0; k < 32; k += 8) {
-                                        __m128i qi8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qblk + k));
-                                        __m256i qi32 = _mm256_cvtepi8_epi32(qi8);
-                                        __m256 qf = _mm256_cvtepi32_ps(qi32);
-                                        vacc = _mm256_fmadd_ps(qf, _mm256_loadu_ps(xblk + k), vacc);
-                                    }
-                                    float tmp[8];
-                                    _mm256_storeu_ps(tmp, vacc);
-                                    for (int i = 0; i < 8; ++i) bsum += tmp[i];
-#else
-                                    for (int k = 0; k < 32; ++k) bsum += static_cast<float>(qblk[k]) * xblk[k];
+#ifdef INFERPEAK_HAVE_AVX2
+                                if (use_avx2) acc = cpu::q8_float_dot_avx2(qp, sp, xp, blocks_k);
+                                else
 #endif
-                                    acc += d * bsum;
-                                }
+                                    for (int b = 0; b < blocks_k; ++b) {
+                                        float d = fp16_to_fp32(sp[b]);
+                                        float bsum = 0.0f;
+                                        const int8_t* qblk = qp + b * 32;
+                                        const float* xblk = xp + b * 32;
+                                        for (int k = 0; k < 32; ++k) bsum += static_cast<float>(qblk[k]) * xblk[k];
+                                        acc += d * bsum;
+                                    }
                                 Y_q8[static_cast<size_t>(m) * g.N + n] = acc;
                             }
                         }
@@ -711,38 +645,23 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
                             for (int m = 0; m < M; ++m) {
                                 const float* xp = X.data() + static_cast<size_t>(m) * g.K;
                                 float acc = 0.0f;
-                                for (int b = 0; b < blocks_k; ++b) {
-                                    float d = fp16_to_fp32(sp[b]);
-                                    float bsum = 0.0f;
-                                    const uint8_t* qblk = qp + b * 16;
-                                    const float* xblk = xp + b * 32;
-#ifdef INFERPEAK_CPU_AVX2
-                                    const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qblk));
-                                    const __m128i mask0f = _mm_set1_epi8(0x0F);
-                                    const __m128i off8 = _mm_set1_epi8(8);
-                                    const __m128i lo_i8 = _mm_sub_epi8(_mm_and_si128(raw16, mask0f), off8);
-                                    const __m128i hi_i8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw16, 4), mask0f), off8);
-                                    const __m256 lo_f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_i8));
-                                    const __m256 lo_f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_i8, 8)));
-                                    const __m256 hi_f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_i8));
-                                    const __m256 hi_f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_i8, 8)));
-                                    __m256 vacc = _mm256_fmadd_ps(lo_f0, _mm256_loadu_ps(xblk), _mm256_setzero_ps());
-                                    vacc = _mm256_fmadd_ps(lo_f1, _mm256_loadu_ps(xblk + 8), vacc);
-                                    vacc = _mm256_fmadd_ps(hi_f0, _mm256_loadu_ps(xblk + 16), vacc);
-                                    vacc = _mm256_fmadd_ps(hi_f1, _mm256_loadu_ps(xblk + 24), vacc);
-                                    float tmp[8];
-                                    _mm256_storeu_ps(tmp, vacc);
-                                    for (int i = 0; i < 8; ++i) bsum += tmp[i];
-#else
-                                    for (int k = 0; k < 16; ++k) {
-                                        uint8_t byte = qblk[k];
-                                        int v0 = static_cast<int>(byte & 0x0Fu) - 8;
-                                        int v1 = static_cast<int>((byte >> 4) & 0x0Fu) - 8;
-                                        bsum += static_cast<float>(v0) * xblk[k] + static_cast<float>(v1) * xblk[k + 16];
-                                    }
+#ifdef INFERPEAK_HAVE_AVX2
+                                if (use_avx2) acc = cpu::q4_float_dot_avx2(qp, sp, xp, blocks_k);
+                                else
 #endif
-                                    acc += d * bsum;
-                                }
+                                    for (int b = 0; b < blocks_k; ++b) {
+                                        float d = fp16_to_fp32(sp[b]);
+                                        float bsum = 0.0f;
+                                        const uint8_t* qblk = qp + b * 16;
+                                        const float* xblk = xp + b * 32;
+                                        for (int k = 0; k < 16; ++k) {
+                                            uint8_t byte = qblk[k];
+                                            int v0 = static_cast<int>(byte & 0x0Fu) - 8;
+                                            int v1 = static_cast<int>((byte >> 4) & 0x0Fu) - 8;
+                                            bsum += static_cast<float>(v0) * xblk[k] + static_cast<float>(v1) * xblk[k + 16];
+                                        }
+                                        acc += d * bsum;
+                                    }
                                 Y_q4[static_cast<size_t>(m) * g.N + n] = acc;
                             }
                         }
@@ -962,20 +881,24 @@ void probe_cpu_ceilings(const HostInfo& host, DeviceProfile& profile) {
 
     // Keep the weight set larger than LLC and the input vector small enough to stay hot.
     constexpr size_t rows = 65536, columns = 4096, blocks_per_row = columns / 32;
-    Q4Block block{fp32_to_fp16(0.02f), {}};
+    auto dot = cpu::q4_dot_scalar;
+#ifdef INFERPEAK_HAVE_AVX2
+    if (cpu::can_use_avx2(host)) dot = cpu::q4_dot_avx2;
+#endif
+    cpu::Q4Block block{fp32_to_fp16(0.02f), {}};
     std::fill_n(block.quants, 16, 0x35);
-    const std::vector<Q4Block> weights(rows * blocks_per_row, block);
+    const std::vector<cpu::Q4Block> weights(rows * blocks_per_row, block);
     std::vector<int8_t> input(columns);
     for (size_t i = 0; i < columns; ++i) input[i] = static_cast<int8_t>(static_cast<int>(i % 127) - 62);
     std::vector<float> output(rows);
     const double seconds = measure([&]() {
         pool.parallel_for([&](unsigned int tid, unsigned int nt) {
             for (size_t row = rows * tid / nt; row < rows * (tid + 1) / nt; ++row) {
-                output[row] = q4_dot(weights.data() + row * blocks_per_row, input.data(), blocks_per_row);
+                output[row] = dot(weights.data() + row * blocks_per_row, input.data(), blocks_per_row);
             }
         });
     });
-    if (seconds > 0.0) profile.cpu_q4_gemv_gbps = weights.size() * sizeof(Q4Block) / (seconds * 1e9);
+    if (seconds > 0.0) profile.cpu_q4_gemv_gbps = weights.size() * sizeof(cpu::Q4Block) / (seconds * 1e9);
 }
 
 DeviceProfile probe_cpu_profile(const HostInfo& host) {

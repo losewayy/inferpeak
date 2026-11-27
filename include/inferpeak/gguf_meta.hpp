@@ -35,7 +35,13 @@ struct ModelEstimate {
     uint64_t active_weight_bytes = 0;
     double active_linear_flops_per_token = 0.0;
     uint64_t kv_cache_bytes = 0;
+    uint64_t kv_reserved_bytes = 0;
     uint64_t ssm_cache_bytes = 0;
+    uint64_t trunk_layers = 0;
+    uint64_t kv_owner_layers = 0;
+    uint64_t trunk_weight_bytes = 0;
+    uint64_t session_overhead_bytes = 0;
+    uint64_t mandatory_resident_bytes = 0;
     uint64_t total_bytes = 0;
     bool fits_vram = false;
     std::string placement = "oom";

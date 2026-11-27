@@ -3,6 +3,7 @@
 #include "inferpeak/gguf_meta.hpp"
 #include "inferpeak/report.hpp"
 #include "inferpeak/stats.hpp"
+#include "cpu/cpu_simd.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -59,10 +60,12 @@ void test_report_requires_valid_measurements() {
     capped.expected_skip = true;
     capped.skip_reason = "memory_budget";
     report.benchmarks.push_back(capped);
+    CHECK(inferpeak::benchmark_run_succeeded(report));
     auto json = inferpeak::render_bench_report_v1_json(report);
     CHECK(json.find("\"overall_status\": \"partial\"") != std::string::npos);
     CHECK(json.find("\"skip_reason\": \"memory_budget\"") != std::string::npos);
     report.benchmarks.back().expected_skip = false;
+    CHECK(!inferpeak::benchmark_run_succeeded(report));
     json = inferpeak::render_bench_report_v1_json(report);
     CHECK(json.find("\"overall_status\": \"fail\"") != std::string::npos);
     CHECK(json.find("\"failed\": 1") != std::string::npos);
@@ -256,9 +259,15 @@ void test_device_profile_peaks() {
     gemm.backend = device.backend;
     gemm.suite = "gemm";
     gemm.dtype = "fp16";
+    gemm.timing = compute_timing_stats({1.0}, "us");
+    gemm.metrics.extra_strings["compute_path"] = "tensor_core";
     gemm.metrics.achieved_tflops = 55.7123456789;
     report.benchmarks.push_back(gemm);
+    gemm.metrics.extra_strings.clear();
+    gemm.metrics.achieved_tflops = 1000.0;
+    report.benchmarks.push_back(gemm);
     gemm.dtype = "int8";
+    gemm.metrics.extra_strings["compute_path"] = "tensor_core";
     gemm.metrics.achieved_tflops = 157.4123456789;
     report.benchmarks.push_back(gemm);
 
@@ -271,7 +280,7 @@ void test_device_profile_peaks() {
           profile.measured_hbm_bw_gbps == exported.devices.at(0).peak_bandwidth_gbps &&
           profile.measured_fp16_tc_tflops == *report.benchmarks.at(0).metrics.achieved_tflops &&
           profile.measured_fp16_tc_tflops == exported.devices.at(0).peak_tflops_fp16 &&
-          profile.measured_int8_tc_tflops == exported.benchmarks.at(1).metrics.achieved_tflops);
+          profile.measured_int8_tc_tflops == exported.benchmarks.at(2).metrics.achieved_tflops);
 }
 
 void test_device_profile_roundtrip() {
@@ -345,14 +354,14 @@ struct GgufFixture {
         number(type, 4);
         number(offset, 8);
     }
-    GgufFixture(uint64_t tensors, uint64_t metadata) {
+    GgufFixture(uint64_t tensors, uint64_t metadata, std::string_view architecture = "test") {
         data << "GGUF";
         number(2, 4);
         number(tensors, 8);
         number(metadata, 8);
         string("general.architecture");
         number(8, 4); // STRING
-        string("test");
+        string(architecture);
     }
     inferpeak::GgufMeta load(size_t tensor_bytes) const {
         const auto header = data.str();
@@ -398,7 +407,8 @@ void test_gguf_estimate() {
     profile.measured_hbm_bw_gbps = 1.0;
     profile.measured_fp16_tc_tflops = 0.01;
     auto e = inferpeak::estimate_model(model, 16, profile);
-    if (e.kv_cache_bytes != 768 || e.ssm_cache_bytes != 896 || e.total_bytes != 2064 || !e.fits_vram ||
+    if (e.kv_cache_bytes != 768 || e.kv_reserved_bytes != 6144 || e.ssm_cache_bytes != 896 ||
+        e.session_overhead_bytes != 476 || e.total_bytes != 7916 || !e.fits_vram ||
         std::abs(e.decode_tok_per_s - 1e9 / 2064) >= 1e-6) {
         throw std::runtime_error("Unexpected GGUF residency or decode ceiling");
     }
@@ -493,6 +503,55 @@ void test_sparse_moe_estimate() {
     const auto json = render_model_estimate_json(model, profile, pcie);
     CHECK(json.find("\"placement\": \"hybrid_offload\"") != std::string::npos);
     CHECK(json.find("\"recommended_cold_expert_path\": \"pcie_stream\"") != std::string::npos);
+
+    profile.vram_total_mb = (matrix_bytes - 1) / mib;
+    profile.host_ram_mb = 100;
+    const auto overflow = estimate_model(model, 128, profile);
+    CHECK(overflow.mandatory_resident_bytes == matrix_bytes && overflow.placement == "oom");
+}
+
+void test_low_bit_and_trunk_estimates() {
+    using namespace inferpeak;
+    GgufFixture fixture(2, 1, "qwen35moe");
+    fixture.tensor("blk.0.ffn_up.weight", {128, 2}, 142, 0);
+    fixture.tensor("blk.2.nextn.eh_proj.weight", {128, 2}, 143, 96);
+    auto model = fixture.load(152);
+    CHECK(model.bytes_by_type.at("PQ2_0") == 68 && model.bytes_by_type.at("PTQ1_0") == 56);
+    model.parameters = {{"qwen35moe.block_count", {3}}, {"qwen35moe.nextn_predict_layers", {1}},
+        {"qwen35moe.embedding_length", {128}}, {"qwen35moe.attention.head_count", {2}},
+        {"qwen35moe.attention.head_count_kv", {1}}};
+    DeviceProfile profile;
+    profile.backend = BackendKind::Cuda;
+    profile.vram_total_mb = 1;
+    profile.measured_hbm_bw_gbps = 100;
+    auto estimate = estimate_model(model, 128, profile);
+    CHECK(estimate.trunk_layers == 2 && estimate.kv_owner_layers == 2);
+    CHECK(estimate.trunk_weight_bytes == 68 && estimate.active_linear_flops_per_token == 512);
+    CHECK(estimate.kv_cache_bytes == 2 * 128 * 256);
+
+    model.architecture = "gemma4";
+    model.parameters = {{"gemma4.block_count", {4}}, {"gemma4.num_kv_shared_layers", {2}},
+        {"gemma4.embedding_length", {128}}, {"gemma4.attention.head_count", {2}},
+        {"gemma4.attention.head_count_kv", {2, 1, 0, 0}}, {"gemma4.attention.key_length", {64}},
+        {"gemma4.attention.sliding_window_pattern", {0, 1, 0, 1}},
+        {"gemma4.head_dim_swa", {32}}, {"gemma4.attention.value_length_swa", {16}}};
+    estimate = estimate_model(model, 128, profile);
+    CHECK(estimate.trunk_layers == 4 && estimate.kv_owner_layers == 2);
+    CHECK(estimate.kv_cache_bytes == 128 * (512 + 96));
+    CHECK(estimate.mandatory_resident_bytes == model.weight_bytes + estimate.kv_reserved_bytes + estimate.session_overhead_bytes);
+}
+
+void test_cpu_dot_dispatch() {
+    using namespace inferpeak;
+    const cpu::Q4Block weights[] = {{0x3c00, {0x10, 0x4a}}, {0x3800, {0xcf, 0x82}}};
+    int8_t input[64];
+    for (int i = 0; i < 64; ++i) input[i] = static_cast<int8_t>(i * 4 - 128);
+    const auto scalar = cpu::q4_dot_scalar(weights, input, 2);
+    CHECK(!cpu::can_use_avx2(HostInfo{}));
+    CHECK(scalar != 0);
+#ifdef INFERPEAK_HAVE_AVX2
+    if (cpu::can_use_avx2(probe_host_info())) CHECK(cpu::q4_dot_avx2(weights, input, 2) == scalar);
+#endif
 }
 
 } // namespace
@@ -508,6 +567,8 @@ int main() try {
     test_device_profile_roundtrip();
     test_gguf_estimate();
     test_sparse_moe_estimate();
+    test_low_bit_and_trunk_estimates();
+    test_cpu_dot_dispatch();
     std::cout << "inferpeak_tests: all unit tests passed\n";
     return 0;
 } catch (const std::exception& e) {

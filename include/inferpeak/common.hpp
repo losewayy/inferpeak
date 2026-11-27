@@ -165,6 +165,7 @@ struct HostInfo {
     double ram_mb = 0.0;
     bool avx2 = false;
     bool fma = false;
+    bool f16c = false;
     bool avx512 = false;
 };
 

@@ -1073,7 +1073,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     double flops = 2.0 * cfg.M * cfg.N * cfg.K;
                     double bytes = 2.0 * (static_cast<double>(cfg.M) * cfg.K + static_cast<double>(cfg.K) * cfg.N + static_cast<double>(cfg.M) * cfg.N);
                     double tf = ts.median > 0.0 ? flops / (ts.median * 1e6) : 0.0;
-                    measured_peak_fp16 = std::max(measured_peak_fp16, tf);
+                    if (use_coop) measured_peak_fp16 = std::max(measured_peak_fp16, tf);
                     BenchmarkEntry e;
                     e.id = dev_prefix + ".gemm.fp16." + cfg.tag;
                     e.suite = "gemm";
@@ -1081,6 +1081,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     e.backend = BackendKind::Vulkan;
                     e.device_index = cap.info.index;
                     e.dtype = "fp16";
+                    if (use_coop) e.metrics.extra_strings["compute_path"] = "tensor_core";
                     e.shape = {{"M", cfg.M}, {"N", cfg.N}, {"K", cfg.K}};
                     e.timing = ts;
                     e.metrics.achieved_tflops = tf;

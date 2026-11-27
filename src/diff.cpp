@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -416,6 +417,7 @@ bool load_bench_report_v1_json(const std::string& json_text, RunReport& out, std
                 e.timing = ts;
             }
             if (auto* mt = bv.get("metrics"); mt && mt->is_obj()) {
+                if (auto* v = mt->get("compute_path"); v && v->is_str()) e.metrics.extra_strings["compute_path"] = v->str();
                 if (auto* v = mt->get("achieved_tflops"); v && v->is_num()) e.metrics.achieved_tflops = v->num();
                 if (auto* v = mt->get("achieved_bandwidth_gbps"); v && v->is_num()) e.metrics.achieved_bandwidth_gbps = v->num();
                 if (auto* v = mt->get("theoretical_ceiling_pct"); v && v->is_num()) e.metrics.theoretical_ceiling_pct = v->num();
@@ -431,7 +433,7 @@ bool load_bench_report_v1_json(const std::string& json_text, RunReport& out, std
 }
 
 bool load_bench_report_v1_file(const std::string& path, RunReport& out, std::string& err) {
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
     if (!ifs) {
         err = "cannot open JSON file: " + path;
         return false;
@@ -442,7 +444,7 @@ bool load_bench_report_v1_file(const std::string& path, RunReport& out, std::str
 }
 
 bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::string& err) {
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
     if (!file) {
         err = "cannot open device profile: " + path;
         return false;

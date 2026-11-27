@@ -29,6 +29,8 @@ constexpr GgmlType types[] = {
     {"TQ1_0", 256, 54}, {"TQ2_0", 256, 66}, {}, {}, {}, {"MXFP4", 32, 17},
     {"NVFP4", 64, 36}, {"Q1_0", 128, 18}, {"Q2_0", 64, 18}, {"F8_E4M3", 1, 1},
 };
+constexpr GgmlType pq2_0{"PQ2_0", 128, 34};
+constexpr GgmlType ptq1_0{"PTQ1_0", 128, 28};
 // GGUF key/value types (strings and arrays are variable-length).
 constexpr unsigned value_sizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
 
@@ -46,7 +48,13 @@ public:
     explicit Reader(const std::string& path) {
         // A read-only mapping faults in header pages on demand. Skipping a field only advances the cursor.
 #ifdef _WIN32
-        const auto file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, nullptr, 0);
+        if (!chars) invalid("invalid UTF-8 path");
+        std::wstring wide(static_cast<size_t>(chars), L'\0');
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, wide.data(), chars)) {
+            invalid("cannot convert UTF-8 path");
+        }
+        const auto file = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) invalid("cannot open " + path);
         LARGE_INTEGER length{};
@@ -151,7 +159,12 @@ bool model_parameter(std::string_view key) {
     const auto dot = key.find('.');
     if (dot == std::string_view::npos) return false;
     const auto suffix = key.substr(dot + 1);
-    return suffix == "block_count" || suffix == "embedding_length" ||
+    return suffix == "block_count" || suffix == "embedding_length" || suffix == "vocab_size" ||
+           suffix == "nextn_predict_layers" || suffix == "attention.shared_kv_layers" ||
+           suffix == "num_kv_shared_layers" || suffix == "attention.num_kv_shared_layers" ||
+           suffix == "attention.sliding_window_pattern" || suffix == "attention.key_length_swa" ||
+           suffix == "attention.value_length_swa" || suffix == "head_dim_swa" ||
+           suffix == "attention.head_dim_swa" ||
            suffix == "expert_count" || suffix == "expert_used_count" ||
            suffix == "expert_feed_forward_length" || suffix == "expert_shared_feed_forward_length" ||
            suffix == "full_attention_interval" || suffix == "attention.head_count" ||
@@ -192,10 +205,11 @@ GgufMeta load_gguf_meta(const std::string& path) {
         if (!rank || rank > 4) invalid("invalid tensor rank for " + tensor.name);
         for (uint64_t d = 0; d < rank; ++d) tensor.dimensions.push_back(reader.number(8));
         const auto id = reader.number(4);
-        if (id >= std::size(types) || !types[id].name) {
+        const GgmlType type = id == 142 ? pq2_0 : id == 143 ? ptq1_0 :
+                              id < std::size(types) ? types[id] : GgmlType{};
+        if (!type.name) {
             invalid("unsupported GGML type " + std::to_string(id) + " for " + tensor.name);
         }
-        const auto& type = types[id];
         tensor.type = type.name;
         if (tensor.dimensions.front() % type.block) invalid("partial GGML block for " + tensor.name);
         tensor.bytes = multiply(tensor.dimensions.front() / type.block, type.bytes);
