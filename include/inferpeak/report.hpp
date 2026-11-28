@@ -18,6 +18,8 @@ RooflineDiagnostic reduce_vulkan_roofline(const RunReport& report, const DeviceI
 struct GgufMeta;
 struct ModelEstimate;
 
+const BenchmarkEntry* select_calibration_winner(const RunReport& report, const DeviceInfo& device,
+                                                std::string_view probe);
 DeviceProfile make_device_profile(const RunReport& report, const DeviceInfo& device);
 std::string render_device_profile_v1_json(const DeviceProfile& profile);
 bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::string& err);

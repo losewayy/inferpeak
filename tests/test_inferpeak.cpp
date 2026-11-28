@@ -4,6 +4,7 @@
 #include "inferpeak/report.hpp"
 #include "inferpeak/stats.hpp"
 #include "cpu/cpu_simd.hpp"
+#include "calibration.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -393,6 +394,9 @@ void test_device_profile_roundtrip() {
     p.mmq_crossover_m = 8;
     p.preferred_gemv_warps = 4;
     p.preferred_gemv_rows_per_warp = 2;
+    p.preferred_mmq_tile_m = 64;
+    p.preferred_mmq_tile_n = 128;
+    p.calibrated = true;
     p.host_ram_mb = 32736.5;
     p.cpu_ddr_bw_gbps = 63.4;
     p.cpu_q4_gemv_gbps = 38.2;
@@ -415,10 +419,108 @@ void test_device_profile_roundtrip() {
     CHECK(restored.pcie_d2h_gbps == p.pcie_d2h_gbps);
     CHECK(restored.pcie_latency_us == p.pcie_latency_us);
 
+    p.backend = inferpeak::BackendKind::Vulkan;
+    p.preferred_vk_gemv_rows = 8;
+    p.vk_supports_int_dot = true;
+    const auto vk_json = inferpeak::render_device_profile_v1_json(p);
+    std::ofstream(file.path, std::ios::binary) << vk_json;
+    CHECK(inferpeak::load_device_profile_file(file.path.string(), restored, err));
+    CHECK(inferpeak::render_device_profile_v1_json(restored) == vk_json);
+
     p.host_ram_mb = p.cpu_ddr_bw_gbps = p.cpu_q4_gemv_gbps = p.pcie_h2d_gbps = p.pcie_d2h_gbps = p.pcie_latency_us = 0;
-    std::ofstream(file.path, std::ios::binary) << inferpeak::render_device_profile_v1_json(p);
+    auto legacy = inferpeak::render_device_profile_v1_json(p);
+    // Remove the optional Tier 2 fields altogether, as in existing v1 files.
+    const auto first_new_field = legacy.find(",\n  \"preferred_mmq_tile_m\"");
+    const auto last_new_field = legacy.find("\n", legacy.find("\"calibrated\""));
+    CHECK(first_new_field != std::string::npos && last_new_field != std::string::npos);
+    const auto trailing_comma = legacy[last_new_field - 1] == ',' ? 1 : 0;
+    legacy.erase(first_new_field, last_new_field - first_new_field - trailing_comma);
+    std::ofstream(file.path, std::ios::binary) << legacy;
     CHECK(inferpeak::load_device_profile_file(file.path.string(), restored, err));
     CHECK(restored.host_ram_mb == 0 && restored.cpu_q4_gemv_gbps == 0 && restored.pcie_h2d_gbps == 0);
+    CHECK(restored.preferred_mmq_tile_m == 0 && restored.preferred_mmq_tile_n == 0 &&
+          restored.preferred_vk_gemv_rows == 0 && !restored.vk_supports_int_dot && !restored.calibrated);
+    CHECK(restored.mmq_crossover_m == p.mmq_crossover_m && restored.preferred_gemv_rows_per_warp == 2);
+}
+
+void test_calibration_selection() {
+    using namespace inferpeak;
+    RunReport report;
+    DeviceInfo cuda;
+    cuda.backend = BackendKind::Cuda;
+    DeviceInfo vk;
+    vk.backend = BackendKind::Vulkan;
+    vk.index = 1;
+    vk.vk_supports_int_dot = true;
+    report.devices = {cuda, vk};
+    const auto add = [&](const DeviceInfo& device, const char* probe, const char* suffix,
+                         const char* dtype, int m, double us) -> BenchmarkEntry& {
+        auto e = calibration_entry(device, probe, suffix, suffix, dtype, m);
+        e.timing = compute_timing_stats({us}, "us");
+        report.benchmarks.push_back(std::move(e));
+        return report.benchmarks.back();
+    };
+    const auto layout = [&](const char* suffix, int warps, int rows, double us, double bw) -> BenchmarkEntry& {
+        auto& e = add(cuda, "gemv_layout", suffix, "q4_0_dp4a", 1, us);
+        e.shape["warps"] = warps;
+        e.shape["rows_per_warp"] = rows;
+        e.metrics.achieved_bandwidth_gbps = bw;
+        return e;
+    };
+    layout("w8.r1", 8, 1, 3.1234567891, 602);
+    layout("w4.r2", 4, 2, 3.1234567891, 603);
+    layout("w2.r1", 2, 1, 3.1234567892, 900);
+    layout("w4.r1", 4, 1, 2, 1000).device_index = 1;
+    layout("w8.r2", 8, 2, 1, 1000).status = "fail";
+    add(cuda, "gemv_layout_q8", "w2.r1", "q8_0_dp4a", 1, 0.5).metrics.achieved_bandwidth_gbps = 2000;
+    add(cuda, "prefill_tile", "128x64", "q4_0_wmma", 128, 240).shape.insert({{"tile_m", 128}, {"tile_n", 64}});
+    add(cuda, "prefill_tile", "64x128", "q4_0_wmma", 128, 160).shape.insert({{"tile_m", 64}, {"tile_n", 128}});
+    add(vk, "gemv_layout", "rows4", "q4_0_int_dot", 1, 8).shape["rows_per_wg"] = 4;
+    auto& vk_best = add(vk, "gemv_layout", "rows8", "q4_0_int_dot", 1, 6);
+    vk_best.shape["rows_per_wg"] = 8;
+    vk_best.metrics.achieved_bandwidth_gbps = 456.12345;
+    for (const auto* device : {&cuda, &vk}) {
+        add(*device, "crossover_gemm", "m2", "gemm", 2, 3);
+        add(*device, "crossover_gemm", "m4", "gemm", 4, 5);
+        add(*device, "crossover_gemv", "m4", "gemv", 4, 5);
+        add(*device, "crossover_gemv", "m12", "gemv", 12, 8);
+        add(*device, "crossover_gemm", "m12", "gemm", 12, 7);
+        add(*device, "crossover_gemv", "m16", "gemv", 16, 10);
+        add(*device, "crossover_gemm", "m16", "gemm", 16, 6);
+    }
+    const auto launch = [&](const char* id, double us) -> BenchmarkEntry& {
+        auto& e = report.benchmarks.emplace_back();
+        e.id = id;
+        e.suite = "launch";
+        e.backend = BackendKind::Cuda;
+        e.timing = compute_timing_stats({us}, "us");
+        return e;
+    };
+    launch("cuda0.launch.single", 87.123456789);
+    launch("cuda0.launch.async_1000", 5.25);
+    launch("cuda0.launch.cuda_graph_1000", 4.5);
+    CHECK(!make_device_profile(report, cuda).recommend_cuda_graph);
+    report.benchmarks.back().timing->median = 3.123456789;
+
+    const auto p = make_device_profile(report, cuda);
+    CHECK(p.calibrated && p.preferred_gemv_warps == 4 && p.preferred_gemv_rows_per_warp == 2);
+    CHECK(p.measured_dp4a_gemv_gbps == 603 && p.preferred_mmq_tile_m == 64 && p.preferred_mmq_tile_n == 128);
+    CHECK(p.mmq_crossover_m == 12 && p.launch_floor_us == 87.123456789 &&
+          p.graph_replay_us == 3.123456789 && p.recommend_cuda_graph);
+    const auto v = make_device_profile(report, vk);
+    CHECK(v.calibrated && v.vk_supports_int_dot && v.preferred_vk_gemv_rows == 8);
+    CHECK(v.measured_dp4a_gemv_gbps == 456.12345 && v.mmq_crossover_m == 0);
+    report.devices.at(1).cooperative_matrix = true;
+    CHECK(make_device_profile(report, report.devices.at(1)).mmq_crossover_m == 12);
+
+    std::reverse(report.benchmarks.begin(), report.benchmarks.end());
+    RunReport restored;
+    std::string err;
+    CHECK(load_bench_report_v1_json(render_bench_report_v1_json(report), restored, err));
+    CHECK(render_device_profile_v1_json(make_device_profile(restored, restored.devices.at(0))) ==
+          render_device_profile_v1_json(p));
+    CHECK(render_device_profile_v1_json(make_device_profile(restored, restored.devices.at(1))) ==
+          render_device_profile_v1_json(make_device_profile(report, report.devices.at(1))));
 }
 
 struct GgufFixture {
@@ -654,6 +756,7 @@ int main() try {
     test_report_and_html_export();
     test_json_roundtrip_and_diff();
     test_device_profile_roundtrip();
+    test_calibration_selection();
     test_gguf_estimate();
     test_sparse_moe_estimate();
     test_low_bit_and_trunk_estimates();

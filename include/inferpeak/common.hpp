@@ -184,6 +184,7 @@ struct DeviceInfo {
     int sm_count = 0;
     int subgroup_size = 0;
     bool cooperative_matrix = false;
+    bool vk_supports_int_dot = false;
     double peak_tflops_fp16 = 0.0;
     double peak_tflops_fp32 = 0.0;
     double peak_bandwidth_gbps = 0.0;
@@ -273,6 +274,11 @@ struct DeviceProfile {
     int mmq_crossover_m = 0;
     int preferred_gemv_warps = 0;
     int preferred_gemv_rows_per_warp = 0;
+    int preferred_mmq_tile_m = 0;
+    int preferred_mmq_tile_n = 0;
+    int preferred_vk_gemv_rows = 0;
+    bool vk_supports_int_dot = false;
+    bool calibrated = false;
     double host_ram_mb = 0.0; // MiB, like HostInfo::ram_mb
     double cpu_ddr_bw_gbps = 0.0;
     double cpu_q4_gemv_gbps = 0.0;
@@ -294,6 +300,7 @@ struct RunOptions {
     bool suite_context = true;
     bool suite_llm = true;
     bool quick = false;
+    bool calibration_only = false;
     bool list_devices = false;
     int warmup_iters = 5;
     int measured_iters = 25;
@@ -306,7 +313,6 @@ struct RunOptions {
     std::string out_md;
     std::string out_html;
     std::string out_profile;
-    std::string out_probe_profile;
     std::string compare_base_json;
     std::string diff_base_json;
     std::string diff_target_json;

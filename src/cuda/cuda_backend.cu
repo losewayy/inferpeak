@@ -1,6 +1,7 @@
 #include "inferpeak/backend.hpp"
 #include "inferpeak/report.hpp"
 #include "inferpeak/stats.hpp"
+#include "calibration.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -194,6 +195,80 @@ __global__ void gemv_dp4a_kernel(const void* __restrict__ weights, const BlockQ8
             const float sum = warp_reduce_sum(acc[r][m]);
             if (lane == 0) y[(token + m) * n + row + r] = sum;
         }
+    }
+}
+
+// Stage one quantization block in FP16 for WMMA. Both paths read the same Q4/Q8 inputs.
+template <int TileM, int TileN>
+__global__ void calibration_gemm_kernel(const BlockQ4_0* w, const BlockQ8Activation* x, float* y,
+                                        int m, int n, int blocks_k) {
+    using namespace nvcuda::wmma;
+    constexpr int warp_tiles = (TileM / 16) * (TileN / 16);
+    constexpr int warps = warp_tiles < 8 ? warp_tiles : 8;
+    constexpr int stride = 32;
+    __shared__ __align__(32) half a[TileM][stride], b[TileN][stride];
+    const int row = blockIdx.y * TileM;
+    const int col = blockIdx.x * TileN;
+    const int warp = threadIdx.x / 32;
+    fragment<accumulator, 16, 16, 16, float> accum[warp_tiles / warps];
+
+    #pragma unroll
+    for (auto& acc : accum) fill_fragment(acc, 0.0f);
+    for (int block = 0; block < blocks_k; ++block) {
+        for (int i = threadIdx.x; i < TileM * stride; i += blockDim.x) {
+            const int r = i / stride, k = i % stride;
+            const auto& xb = x[(row + r) * blocks_k + block];
+            const int q = static_cast<int8_t>(static_cast<uint32_t>(xb.qs[k / 4]) >> (8 * (k % 4)));
+            a[r][k] = __float2half(row + r < m ? __half2float(xb.d) * q : 0.0f);
+        }
+        for (int i = threadIdx.x; i < TileN * stride; i += blockDim.x) {
+            const int c = i / stride, k = i % stride;
+            const auto& wb = w[(col + c) * blocks_k + block];
+            const int q = ((wb.qs[k % 16] >> (4 * (k / 16))) & 15) - 8;
+            b[c][k] = __float2half(__half2float(wb.d) * q);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < warp_tiles / warps; ++i) {
+            const int tile = warp + i * warps;
+            const int r = 16 * (tile / (TileN / 16));
+            const int c = 16 * (tile % (TileN / 16));
+            #pragma unroll
+            for (int k = 0; k < stride; k += 16) {
+                fragment<matrix_a, 16, 16, 16, half, row_major> af;
+                fragment<matrix_b, 16, 16, 16, half, col_major> bf;
+                load_matrix_sync(af, &a[r][k], stride);
+                load_matrix_sync(bf, &b[c][k], stride);
+                mma_sync(accum[i], af, bf, accum[i]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < warp_tiles / warps; ++i) {
+        const int tile = warp + i * warps;
+        const int r = row + 16 * (tile / (TileN / 16));
+        const int c = col + 16 * (tile % (TileN / 16));
+        // The crossover allocates a full 16-row tile and times the padded store.
+        store_matrix_sync(y + r * n + c, accum[i], n, mem_row_major);
+    }
+}
+
+__global__ void init_calibration_inputs(BlockQ4_0* q4, BlockQ8_0* q8, BlockQ8Activation* x,
+                                        int weight_blocks, int activation_blocks) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < weight_blocks) {
+        q4[i].d = __float2half(0.125f);
+        q8[i].d = __float2half(0.0625f);
+        for (int j = 0; j < 16; ++j) {
+            q4[i].qs[j] = static_cast<uint8_t>(i * 11 + j * 37);
+            q8[i].qs[j] = static_cast<int8_t>((i + j * 13) % 127 - 63);
+            q8[i].qs[j + 16] = static_cast<int8_t>((i + j * 17) % 127 - 63);
+        }
+    }
+    if (i < activation_blocks) {
+        x[i].d = __float2half(0.03125f);
+        for (int j = 0; j < 8; ++j) x[i].qs[j] = 0x07030501u ^ ((i + j * 11) * 0x010101u);
     }
 }
 
@@ -600,8 +675,139 @@ std::optional<TimingStats> measure_cuda(const RunOptions& opts, cudaStream_t str
     return compute_timing_stats(samples, "us");
 }
 
+template <bool Q4>
+bool launch_dp4a(const void* w, const void* x, void* y, int m, int n, int k, int warps, int rows,
+                 cudaStream_t stream) {
+    const int batch = std::min(m, 4);
+    const dim3 grid(n / (warps * rows), m / batch);
+    auto dispatch = [&]<int Rows, int Batch>() {
+        gemv_dp4a_kernel<Q4, Rows, Batch><<<grid, warps * 32, 0, stream>>>(
+            w, static_cast<const BlockQ8Activation*>(x), static_cast<float*>(y), n, k / 32);
+    };
+    auto dispatch_batch = [&]<int Rows>() {
+        if (batch == 1) dispatch.template operator()<Rows, 1>();
+        else if (batch == 2) dispatch.template operator()<Rows, 2>();
+        else dispatch.template operator()<Rows, 4>();
+    };
+    if (rows == 1) dispatch_batch.template operator()<1>();
+    else dispatch_batch.template operator()<2>();
+    return cudaGetLastError() == cudaSuccess;
+}
+
+template <int TileM, int TileN>
+bool launch_calibration_gemm(const void* w, const void* x, void* y, int m, cudaStream_t stream) {
+    constexpr int n = kCalibrationWidth, blocks_k = kCalibrationWidth / 32;
+    constexpr int threads = 32 * std::min(8, TileM * TileN / 256);
+    const dim3 grid(n / TileN, (m + TileM - 1) / TileM);
+    calibration_gemm_kernel<TileM, TileN><<<grid, threads, 0, stream>>>(
+        static_cast<const BlockQ4_0*>(w), static_cast<const BlockQ8Activation*>(x),
+        static_cast<float*>(y), m, n, blocks_k);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+template <typename Time>
+void run_cuda_calibration(const DeviceInfo& device, int compute_major, cudaStream_t stream,
+                          Time time_us, RunReport& report) {
+    constexpr int width = kCalibrationWidth, blocks_k = width / 32, prefill_m = 128;
+    constexpr int weight_blocks = width * blocks_k;
+    CudaBuffer q4, q8, x, y;
+    auto setup = calibration_entry(device, "setup", "inputs", "Initialize CUDA calibration inputs", "bytes", 1);
+    if (compute_major < 7) {
+        setup.status = "skip";
+        setup.expected_skip = true;
+        setup.notes = "Calibration requires CUDA Tensor Cores";
+        report.benchmarks.push_back(std::move(setup));
+        return;
+    }
+    if (!q4.allocate(weight_blocks * sizeof(BlockQ4_0)) || !q8.allocate(weight_blocks * sizeof(BlockQ8_0)) ||
+        !x.allocate(prefill_m * blocks_k * sizeof(BlockQ8Activation)) || !y.allocate(prefill_m * width * sizeof(float))) {
+        setup.status = "fail";
+        setup.notes = "Could not allocate CUDA calibration buffers";
+        report.benchmarks.push_back(std::move(setup));
+        return;
+    }
+    init_calibration_inputs<<<weight_blocks / 256, 256, 0, stream>>>(
+        static_cast<BlockQ4_0*>(q4.data), static_cast<BlockQ8_0*>(q8.data),
+        static_cast<BlockQ8Activation*>(x.data), weight_blocks, prefill_m * blocks_k);
+
+    struct Layout { int warps, rows; };
+    constexpr Layout layouts[] = {{2, 1}, {4, 1}, {4, 2}, {8, 1}, {8, 2}};
+    for (const bool use_q4 : {true, false}) {
+        std::vector<BenchmarkEntry> race;
+        for (const auto [warps, rows] : layouts) {
+            auto e = calibration_entry(device, use_q4 ? "gemv_layout" : "gemv_layout_q8",
+                                       "w" + std::to_string(warps) + ".r" + std::to_string(rows),
+                                       "CUDA quantized GEMV layout", use_q4 ? "q4_0_dp4a" : "q8_0_dp4a", 1);
+            e.shape["warps"] = warps;
+            e.shape["rows_per_warp"] = rows;
+            race.push_back(std::move(e));
+        }
+        measure_race(race, [&](size_t i) {
+            const auto [warps, rows] = layouts[i];
+            return time_us([&]() {
+                return use_q4 ? launch_dp4a<true>(q4.data, x.data, y.data, 1, width, width, warps, rows, stream)
+                              : launch_dp4a<false>(q8.data, x.data, y.data, 1, width, width, warps, rows, stream);
+            });
+        });
+        const double bytes = weight_blocks * (use_q4 ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0)) +
+                             blocks_k * sizeof(BlockQ8Activation) + width * sizeof(float);
+        for (auto& e : race) {
+            if (has_valid_measurement(e)) {
+                e.metrics.achieved_bandwidth_gbps = bytes / (e.timing->median * 1000.0);
+                e.notes = "Warm buffers, effective packed input and output bandwidth";
+            }
+            report.benchmarks.push_back(std::move(e));
+        }
+    }
+    const auto* best = select_calibration_winner(report, device, "gemv_layout");
+    const int warps = best ? static_cast<int>(best->shape.at("warps")) : 0;
+    const int rows = best ? static_cast<int>(best->shape.at("rows_per_warp")) : 0;
+
+    using Launch = bool (*)(const void*, const void*, void*, int, cudaStream_t);
+    struct Tile { int m, n; Launch launch; };
+    constexpr Tile tiles[] = {
+        {64, 64, launch_calibration_gemm<64, 64>}, {64, 128, launch_calibration_gemm<64, 128>},
+        {128, 64, launch_calibration_gemm<128, 64>}, {128, 128, launch_calibration_gemm<128, 128>},
+    };
+    std::vector<BenchmarkEntry> prefill;
+    for (const auto& tile : tiles) {
+        auto e = calibration_entry(device, "prefill_tile", std::to_string(tile.m) + "x" + std::to_string(tile.n),
+                                   "CUDA prefill tile", "q4_0_wmma", prefill_m);
+        e.shape["tile_m"] = tile.m;
+        e.shape["tile_n"] = tile.n;
+        prefill.push_back(std::move(e));
+    }
+    measure_race(prefill, [&](size_t i) {
+        return time_us([&]() { return tiles[i].launch(q4.data, x.data, y.data, prefill_m, stream); });
+    });
+    for (auto& e : prefill) {
+        if (has_valid_measurement(e)) e.metrics.achieved_tflops = 2.0 * prefill_m * width * width / (e.timing->median * 1e6);
+        report.benchmarks.push_back(std::move(e));
+    }
+
+    if (!warps) return;
+    for (const int m : kCrossoverRows) {
+        const auto suffix = "m" + std::to_string(m);
+        std::array pair{
+            calibration_entry(device, "crossover_gemv", suffix, "CUDA batched Q4 GEMV", "q4_0_dp4a", m),
+            calibration_entry(device, "crossover_gemm", suffix, "CUDA tiled Q4 GEMM", "q4_0_wmma", m),
+        };
+        pair[0].shape["warps"] = warps;
+        pair[0].shape["rows_per_warp"] = rows;
+        pair[1].shape["tile_m"] = 16;
+        pair[1].shape["tile_n"] = 64;
+        measure_race(pair, [&](size_t i) {
+            return time_us([&]() {
+                return i == 0 ? launch_dp4a<true>(q4.data, x.data, y.data, m, width, width, warps, rows, stream)
+                              : launch_calibration_gemm<16, 64>(q4.data, x.data, y.data, m, stream);
+            });
+        });
+        for (auto& e : pair) report.benchmarks.push_back(std::move(e));
+    }
+}
+
 template <typename Flush>
-void run_llm_suite(const RunOptions& opts, int device, const CublasLtDyn& lt, cudaStream_t stream,
+void run_llm_suite(const RunOptions& opts, const DeviceInfo& device, const CublasLtDyn& lt, cudaStream_t stream,
                    cudaEvent_t start, cudaEvent_t stop, Flush flush, RunReport& report) {
     constexpr int n = 4096, k = 4096, max_m = 256;
     constexpr int largest_n = 151936, largest_k = 2048;
@@ -611,15 +817,18 @@ void run_llm_suite(const RunOptions& opts, int device, const CublasLtDyn& lt, cu
         weights.fill(static_cast<size_t>(largest_n) * (largest_k / 32) * sizeof(BlockQ8_0), stream) &&
         x.fill(max_m * k * sizeof(half), stream) && y.allocate(max_m * n * sizeof(float));
     const bool tc_ready = inputs_ready && workspace.allocate(workspace_bytes);
+    const auto* best = select_calibration_winner(report, device, "gemv_layout");
+    const int best_warps = best ? static_cast<int>(best->shape.at("warps")) : 4;
+    const int best_rows = best ? static_cast<int>(best->shape.at("rows_per_warp")) : 1;
 
     auto run = [&](const char* probe, const char* dtype, int m, int out, int inner, auto launch) {
         BenchmarkEntry e;
-        e.id = "cuda" + std::to_string(device) + ".llm." + probe + "." + dtype + "." +
+        e.id = "cuda" + std::to_string(device.index) + ".llm." + probe + "." + dtype + "." +
                std::to_string(m) + "x" + std::to_string(out) + "x" + std::to_string(inner);
         e.suite = to_string(SuiteKind::Llm);
         e.name = std::string(dtype) + " " + std::to_string(m) + "x" + std::to_string(out) + "x" + std::to_string(inner);
         e.backend = BackendKind::Cuda;
-        e.device_index = device;
+        e.device_index = device.index;
         e.dtype = dtype;
         e.shape = {{"M", m}, {"N", out}, {"K", inner}};
         e.metrics.extra_strings["probe"] = probe;
@@ -639,29 +848,10 @@ void run_llm_suite(const RunOptions& opts, int device, const CublasLtDyn& lt, cu
         const char* dtype = q4 ? "q4_0_dp4a" : "q8_0_dp4a";
         const int batch = std::min(m, 4);
         auto e = run(probe, dtype, m, out, inner, [&]() {
-            if (!inputs_ready) return false;
-            const dim3 grid(out / (warps * rows), m / batch);
-            auto dispatch = [&](auto r, auto b) {
-                gemv_dp4a_kernel<Quant::value, decltype(r)::value, decltype(b)::value><<<grid, warps * 32, 0, stream>>>(
-                    weights.data, static_cast<const BlockQ8Activation*>(x.data),
-                    static_cast<float*>(y.data), out, inner / 32);
-            };
-            auto dispatch_batch = [&](auto r) {
-                if (batch == 1) dispatch(r, std::integral_constant<int, 1>{});
-                else if (batch == 2) dispatch(r, std::integral_constant<int, 2>{});
-                else dispatch(r, std::integral_constant<int, 4>{});
-            };
-            if (rows == 1) dispatch_batch(std::integral_constant<int, 1>{});
-            else dispatch_batch(std::integral_constant<int, 2>{});
-            return cudaGetLastError() == cudaSuccess;
+            return inputs_ready && launch_dp4a<q4>(weights.data, x.data, y.data, m, out, inner, warps, rows, stream);
         });
         e.shape["warps"] = warps;
         e.shape["rows_per_warp"] = rows;
-        if (std::strcmp(probe, "autotune") == 0) {
-            const auto tag = ".w" + std::to_string(warps) + ".r" + std::to_string(rows);
-            e.id += tag;
-            e.name += tag;
-        }
         if (e.timing) {
             const double weight_bytes = static_cast<double>(out) * (inner / 32) *
                                         (q4 ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0));
@@ -680,18 +870,6 @@ void run_llm_suite(const RunOptions& opts, int device, const CublasLtDyn& lt, cu
                                     std::pair{n, k}, std::pair{14336, 4096}}) {
         gemv("sweep", std::true_type{}, 1, out, inner, 4, 1);
         gemv("sweep", std::false_type{}, 1, out, inner, 4, 1);
-    }
-    int best_warps = 4, best_rows = 1;
-    double best_us = 0.0;
-    for (int rows : {1, 2}) {
-        for (int warps : {4, 8}) {
-            const double us = gemv("autotune", std::true_type{}, 1, n, k, warps, rows);
-            if (us > 0.0 && (best_us == 0.0 || us < best_us)) {
-                best_us = us;
-                best_warps = warps;
-                best_rows = rows;
-            }
-        }
     }
     for (int m : {1, 2, 4, 8, 16, 32, 64, 128, 256}) {
         gemv("crossover", std::true_type{}, m, n, k, best_warps, best_rows);
@@ -752,87 +930,111 @@ std::vector<DeviceInfo> discover_cuda_devices() {
     return out;
 }
 
-void probe_pcie_ceilings(const DeviceInfo& device, DeviceProfile& profile) {
-    if (cudaSetDevice(device.index) != cudaSuccess) return;
-    constexpr size_t bulk_bytes = 64ULL * 1024 * 1024;
-    constexpr size_t small_bytes = 4 * 1024;
+static void run_cuda_profile_transfer(const DeviceInfo& device, cudaStream_t stream,
+                                      cudaEvent_t start, cudaEvent_t stop, RunReport& report) {
+    constexpr size_t mib = 1024 * 1024;
+    constexpr size_t bulk = 64 * mib;
+    const size_t working_set = std::max<size_t>(128 * mib, 3 * device.l2_cache_bytes);
     struct PinnedBuffer {
         void* data = nullptr;
         ~PinnedBuffer() { if (data) cudaFreeHost(data); }
     } host;
-    CudaBuffer gpu;
-    if (cudaMallocHost(&host.data, bulk_bytes) != cudaSuccess || !gpu.fill(bulk_bytes, nullptr)) return;
-    std::memset(host.data, 2, bulk_bytes);
-
-    cudaEvent_t start = nullptr, stop = nullptr;
-    if (cudaEventCreate(&start) == cudaSuccess && cudaEventCreate(&stop) == cudaSuccess) {
-        RunOptions opts;
-        opts.warmup_iters = 2;
-        opts.measured_iters = 5;
-        auto transfer = [&](void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
-            return measure_cuda(opts, nullptr, start, stop, []() {}, [&]() {
-                return cudaMemcpyAsync(dst, src, bytes, kind, nullptr) == cudaSuccess;
-            });
-        };
-        const auto h2d = transfer(gpu.data, host.data, bulk_bytes, cudaMemcpyHostToDevice);
-        const auto d2h = transfer(host.data, gpu.data, bulk_bytes, cudaMemcpyDeviceToHost);
-        if (h2d) profile.pcie_h2d_gbps = bulk_bytes / (h2d->median * 1000.0);
-        if (d2h) profile.pcie_d2h_gbps = bulk_bytes / (d2h->median * 1000.0);
-        const auto small_h2d = transfer(gpu.data, host.data, small_bytes, cudaMemcpyHostToDevice);
-        const auto small_d2h = transfer(host.data, gpu.data, small_bytes, cudaMemcpyDeviceToHost);
-        if (small_h2d && small_d2h) profile.pcie_latency_us = (small_h2d->median + small_d2h->median) / 2.0;
+    CudaBuffer src, dst;
+    const bool gpu_ready = src.fill(working_set, stream) && dst.allocate(working_set);
+    const bool host_ready = cudaMallocHost(&host.data, bulk) == cudaSuccess;
+    if (host_ready) std::memset(host.data, 2, bulk);
+    RunOptions opts;
+    opts.warmup_iters = 2;
+    opts.measured_iters = 5;
+    const auto emit = [&](const char* kind, const char* name, size_t bytes, size_t traffic, bool ready, auto launch) {
+        BenchmarkEntry e;
+        e.id = "cuda" + std::to_string(device.index) + ".transfer." + kind + "." + format_bytes_label(bytes);
+        e.suite = "transfer";
+        e.name = name;
+        e.backend = BackendKind::Cuda;
+        e.device_index = device.index;
+        e.dtype = "bytes";
+        e.shape["bytes"] = bytes;
+        if (ready) e.timing = measure_cuda(opts, stream, start, stop, []() {}, launch);
+        if (e.timing) e.metrics.achieved_bandwidth_gbps = traffic / (e.timing->median * 1000.0);
+        else {
+            e.status = "fail";
+            e.notes = "CUDA profile transfer allocation, execution or timing failed";
+        }
+        report.benchmarks.push_back(std::move(e));
+    };
+    for (const size_t bytes : {size_t{4096}, bulk}) {
+        emit("pinned_h2d", "Pinned H2D", bytes, bytes, gpu_ready && host_ready, [&]() {
+            return cudaMemcpyAsync(src.data, host.data, bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+        });
+        emit("pinned_d2h", "Pinned D2H", bytes, bytes, gpu_ready && host_ready, [&]() {
+            return cudaMemcpyAsync(host.data, src.data, bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+        });
     }
-    if (start) cudaEventDestroy(start);
-    if (stop) cudaEventDestroy(stop);
+    emit("vram_d2d", "VRAM D2D", working_set, 2 * working_set, gpu_ready, [&]() {
+        vram_copy_vec4_kernel<<<256, 256, 0, stream>>>(static_cast<const uint4*>(src.data),
+                                                    static_cast<uint4*>(dst.data), working_set / 16, 0);
+        return cudaGetLastError() == cudaSuccess;
+    });
+}
+
+static void run_cuda_profile_gemm(const DeviceInfo& device, const CublasLtDyn& lt, cudaStream_t stream,
+                                  cudaEvent_t start, cudaEvent_t stop, RunReport& report) {
+    constexpr int m = 512, n = 4096, k = 4096;
+    constexpr size_t ws_bytes = 16 * 1024 * 1024;
+    CudaBuffer w, x, y, workspace;
+    const bool ready = w.fill(n * k * sizeof(half), stream) && x.fill(m * k * sizeof(half), stream) &&
+                       y.allocate(m * n * sizeof(float)) && workspace.allocate(ws_bytes);
+    RunOptions opts;
+    opts.warmup_iters = 1;
+    opts.measured_iters = 3;
+    for (const bool int8 : {false, true}) {
+        BenchmarkEntry e;
+        e.suite = "gemm";
+        e.name = int8 ? "Profile INT8 Tensor Core GEMM" : "Profile FP16 Tensor Core GEMM";
+        e.dtype = int8 ? "int8" : "fp16";
+        e.id = "cuda" + std::to_string(device.index) + ".gemm.profile." + e.dtype;
+        e.backend = BackendKind::Cuda;
+        e.device_index = device.index;
+        e.shape = {{"M", m}, {"N", n}, {"K", k}};
+        TensorCoreMatmul matmul(lt);
+        const auto status = ready ? matmul.prepare(m, n, k, int8, ws_bytes) : CUBLAS_STATUS_ALLOC_FAILED;
+        if (status == CUBLAS_STATUS_SUCCESS) {
+            e.timing = measure_cuda(opts, stream, start, stop, []() {}, [&]() {
+                return matmul.run(w.data, x.data, y.data, workspace.data, stream);
+            });
+        }
+        if (e.timing) {
+            e.metrics.achieved_tflops = 2.0 * m * n * k / (e.timing->median * 1e6);
+            e.metrics.extra_strings["compute_path"] = "tensor_core";
+        } else if (algorithm_unavailable(status)) {
+            e.status = "skip";
+            e.expected_skip = true;
+            e.notes = "No supported cuBLASLt Tensor Core algorithm for this shape and dtype";
+        } else {
+            e.status = "fail";
+            e.notes = "CUDA profile GEMM allocation, execution or timing failed";
+        }
+        report.benchmarks.push_back(std::move(e));
+    }
 }
 
 DeviceProfile probe_cuda_profile(const DeviceInfo& device, const HostInfo& host) {
     RunReport report;
     report.generated_at = utc_now_iso8601();
     report.host = host;
-    auto profile = make_device_profile(report, device);
-    if (cudaSetDevice(device.index) != cudaSuccess) return profile;
+    if (cudaSetDevice(device.index) != cudaSuccess) return make_device_profile(report, device);
     cudaEvent_t start = nullptr, stop = nullptr;
     if (cudaEventCreate(&start) == cudaSuccess && cudaEventCreate(&stop) == cudaSuccess) {
-        RunOptions opts;
-        opts.warmup_iters = 1;
-        opts.measured_iters = 3;
-        const auto prepare = []() {};
-        CudaBuffer src, dst;
-        const auto bytes = std::max<uint64_t>(128 * 1024 * 1024, 3 * device.l2_cache_bytes);
-        if (src.fill(bytes, nullptr) && dst.allocate(bytes)) {
-            auto stats = measure_cuda(opts, nullptr, start, stop, prepare, [&]() {
-                vram_copy_vec4_kernel<<<256, 256>>>(static_cast<const uint4*>(src.data),
-                                                   static_cast<uint4*>(dst.data), bytes / 16, 0);
-                return cudaGetLastError() == cudaSuccess;
-            });
-            if (stats) profile.measured_hbm_bw_gbps = 2.0 * bytes / (stats->median * 1000.0);
-        }
-
-        constexpr int m = 512, n = 4096, k = 4096;
-        constexpr size_t ws_bytes = 16 * 1024 * 1024;
+        run_cuda_profile_transfer(device, nullptr, start, stop, report);
         CublasLtDyn lt;
         lt.init();
-        CudaBuffer w, x, y, workspace;
-        if (w.fill(n * k * sizeof(half), nullptr) &&
-            x.fill(m * k * sizeof(half), nullptr) && y.allocate(m * n * sizeof(float)) && workspace.allocate(ws_bytes)) {
-            for (const bool int8 : {false, true}) {
-                TensorCoreMatmul matmul(lt);
-                if (matmul.prepare(m, n, k, int8, ws_bytes) != CUBLAS_STATUS_SUCCESS) continue;
-                auto stats = measure_cuda(opts, nullptr, start, stop, prepare,
-                                          [&]() { return matmul.run(w.data, x.data, y.data, workspace.data, nullptr); });
-                if (stats) {
-                    auto& tflops = int8 ? profile.measured_int8_tc_tflops : profile.measured_fp16_tc_tflops;
-                    tflops = 2.0 * m * n * k / (stats->median * 1e6);
-                }
-            }
-        }
+        run_cuda_profile_gemm(device, lt, nullptr, start, stop, report);
     }
     if (start) cudaEventDestroy(start);
     if (stop) cudaEventDestroy(stop);
-    probe_pcie_ceilings(device, profile);
-    probe_cpu_ceilings(host, profile);
-    return profile;
+    run_cpu_profile_benchmarks(host, report);
+    return make_device_profile(report, device);
 }
 
 void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunReport& report) {
@@ -872,7 +1074,8 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
             continue;
         }
         CublasLtDyn lt;
-        if (opts.suite_gemm || opts.suite_llm) lt.init();
+        const bool profile_probes = opts.calibration_only || !opts.out_profile.empty();
+        if (opts.suite_gemm || opts.suite_llm || profile_probes) lt.init();
 
         // L2 flush buffer: 2x L2 cache (min 64MB)
         uint64_t flush_bytes = std::max<uint64_t>(static_cast<uint64_t>(prop.l2CacheSize) * 2ULL, 64ULL * 1024 * 1024);
@@ -924,6 +1127,10 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
                 ts.clock_temp_samples.push_back(nvml.sample(ms));
             }
         };
+
+        if (profile_probes && !opts.suite_transfer) run_cuda_profile_transfer(device, stream, ev0, ev1, report);
+        if (profile_probes && !opts.suite_gemm) run_cuda_profile_gemm(device, lt, stream, ev0, ev1, report);
+        if (profile_probes || opts.suite_llm) run_cuda_calibration(device, prop.major, stream, time_cuda_event_us, report);
 
         // (a) Transfer ladder (4KB -> 512MB)
         if (opts.suite_transfer) {
@@ -1133,7 +1340,9 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
         }
 
         // (c) Launch & submission floor: 1x sync vs 1000x async vs CUDA Graph capture/replay
-        if (opts.suite_launch) {
+        if (opts.suite_launch || profile_probes) {
+            const int launch_warmups = opts.suite_launch ? warmup : kCalibrationWarmups;
+            const int launch_iters = opts.suite_launch ? iters : kCalibrationSamples;
             int* d_sink = nullptr;
             cudaMalloc(&d_sink, sizeof(int));
             const int N_LAUNCH = 1000;
@@ -1153,7 +1362,7 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
             if (!graph_exec) cudaGetLastError();
 
             std::vector<double> s_single, s_async_wall, s_async_gpu, s_graph_wall;
-            for (int it = -warmup; it < iters; ++it) {
+            for (int it = -launch_warmups; it < launch_iters; ++it) {
                 auto t0 = Clock::now();
                 noop_kernel<<<1, 64, 0, stream>>>(d_sink, 0);
                 const bool single_ok = cudaStreamSynchronize(stream) == cudaSuccess && cudaGetLastError() == cudaSuccess;
@@ -1171,7 +1380,7 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
                 if (async_ok) cudaEventElapsedTime(&ms_gpu, ev0, ev1);
                 double u_agpu = static_cast<double>(ms_gpu) * 1000.0 / N_LAUNCH;
 
-                double u_gr = u_awall;
+                double u_gr = -1.0;
                 if (graph_exec) {
                     auto g0 = Clock::now();
                     const auto launch = cudaGraphLaunch(graph_exec, stream);
@@ -1458,7 +1667,7 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
 
         if (opts.suite_llm) {
             const auto first = report.benchmarks.size();
-            run_llm_suite(opts, dev_idx, lt, stream, ev0, ev1, flush_l2, report);
+            run_llm_suite(opts, device, lt, stream, ev0, ev1, flush_l2, report);
             for (size_t i = first; i < report.benchmarks.size(); ++i) {
                 const auto& entry = report.benchmarks[i];
                 if (entry.dtype == "fp16_tc") {

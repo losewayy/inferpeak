@@ -473,8 +473,6 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
         report.benchmarks.push_back(std::move(e2));
     }
 
-    if (measured_peak_bw <= 0.0) measured_peak_bw = 45.0;
-
     // (d) LLM/DiT Matrix suite: Prefill GEMM + Decode GEMV
     if (opts.suite_gemm) {
         // Prefill GEMM (FP32 AVX2+FMA blocked microkernel)
@@ -689,7 +687,7 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
                     e.timing = ts;
                     e.metrics.achieved_bandwidth_gbps = bw_gbps;
                     e.metrics.achieved_tflops = tflops;
-                    e.metrics.theoretical_ceiling_pct = 100.0 * bw_gbps / std::max(1.0, measured_peak_bw);
+                    if (measured_peak_bw > 0.0) e.metrics.theoretical_ceiling_pct = 100.0 * bw_gbps / measured_peak_bw;
                     e.metrics.arithmetic_intensity_flops_per_byte = ai;
                     e.metrics.decode_tok_per_s = tok_s;
                     e.metrics.bottleneck = BottleneckKind::BandwidthBound;
@@ -854,11 +852,16 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
 }
 
 void run_cpu_benchmarks(const RunOptions& opts, const HostInfo& host, RunReport& report) {
-    run_cpu_benchmarks_impl(opts, host, report, false);
+    if (opts.calibration_only) {
+        auto quick = opts;
+        quick.suite_gemm = true;
+        run_cpu_benchmarks_impl(quick, host, report, true);
+    } else {
+        run_cpu_benchmarks_impl(opts, host, report, false);
+    }
 }
 
-void probe_cpu_ceilings(const HostInfo& host, DeviceProfile& profile) {
-    profile.host_ram_mb = host.ram_mb;
+void run_cpu_profile_benchmarks(const HostInfo& host, RunReport& report) {
     ThreadPool pool(static_cast<unsigned int>(std::clamp(host.cpu_cores, 1, 32)));
     auto measure = [](auto&& run) {
         run();
@@ -866,17 +869,28 @@ void probe_cpu_ceilings(const HostInfo& host, DeviceProfile& profile) {
         for (int i = 0; i < 3; ++i) {
             const auto start = Clock::now();
             run();
-            samples.push_back(std::chrono::duration<double>(Clock::now() - start).count());
+            samples.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
         }
-        std::sort(samples.begin(), samples.end());
-        return samples[1];
+        return compute_timing_stats(samples, "us");
+    };
+    const auto record = [&](std::string id, std::string suite, std::string name, std::string dtype,
+                            std::map<std::string, int64_t> shape, size_t bytes, TimingStats timing) {
+        BenchmarkEntry e;
+        e.id = std::move(id);
+        e.suite = std::move(suite);
+        e.name = std::move(name);
+        e.dtype = std::move(dtype);
+        e.shape = std::move(shape);
+        e.timing = std::move(timing);
+        if (has_valid_measurement(e)) e.metrics.achieved_bandwidth_gbps = bytes / (e.timing->median * 1000.0);
+        report.benchmarks.push_back(std::move(e));
     };
     {
         constexpr size_t bytes = 256ULL * 1024 * 1024;
         const std::vector<uint8_t> src(bytes, 0x5a);
         std::vector<uint8_t> dst(bytes);
-        const double seconds = measure([&]() { parallel_memcpy(pool, dst.data(), src.data(), bytes); });
-        if (seconds > 0.0) profile.cpu_ddr_bw_gbps = 2.0 * bytes / (seconds * 1e9);
+        record("cpu0.transfer.profile_ddr", "transfer", "Profile DRAM copy", "bytes", {{"bytes", bytes}}, 2 * bytes,
+               measure([&]() { parallel_memcpy(pool, dst.data(), src.data(), bytes); }));
     }
 
     // Keep the weight set larger than LLC and the input vector small enough to stay hot.
@@ -886,19 +900,20 @@ void probe_cpu_ceilings(const HostInfo& host, DeviceProfile& profile) {
     if (cpu::can_use_avx2(host)) dot = cpu::q4_dot_avx2;
 #endif
     cpu::Q4Block block{fp32_to_fp16(0.02f), {}};
-    std::fill_n(block.quants, 16, 0x35);
+    std::fill_n(block.quants, 16, uint8_t{0x35});
     const std::vector<cpu::Q4Block> weights(rows * blocks_per_row, block);
     std::vector<int8_t> input(columns);
     for (size_t i = 0; i < columns; ++i) input[i] = static_cast<int8_t>(static_cast<int>(i % 127) - 62);
     std::vector<float> output(rows);
-    const double seconds = measure([&]() {
+    auto timing = measure([&]() {
         pool.parallel_for([&](unsigned int tid, unsigned int nt) {
             for (size_t row = rows * tid / nt; row < rows * (tid + 1) / nt; ++row) {
                 output[row] = dot(weights.data() + row * blocks_per_row, input.data(), blocks_per_row);
             }
         });
     });
-    if (seconds > 0.0) profile.cpu_q4_gemv_gbps = weights.size() * sizeof(cpu::Q4Block) / (seconds * 1e9);
+    record("cpu0.gemv.profile_q4", "gemv", "Profile Q4 GEMV", "q4_0",
+           {{"M", 1}, {"N", rows}, {"K", columns}}, weights.size() * sizeof(cpu::Q4Block), std::move(timing));
 }
 
 DeviceProfile probe_cpu_profile(const HostInfo& host) {
@@ -912,10 +927,8 @@ DeviceProfile probe_cpu_profile(const HostInfo& host) {
     report.generated_at = utc_now_iso8601();
     report.host = host;
     run_cpu_benchmarks_impl(opts, host, report, true);
-    auto profile = make_device_profile(report, discover_cpu_devices(host).front());
-    probe_cpu_ceilings(host, profile);
-    profile.measured_hbm_bw_gbps = profile.cpu_ddr_bw_gbps;
-    return profile;
+    run_cpu_profile_benchmarks(host, report);
+    return make_device_profile(report, discover_cpu_devices(host).front());
 }
 
 } // namespace inferpeak

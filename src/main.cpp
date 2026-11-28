@@ -1,4 +1,5 @@
 #include "inferpeak/backend.hpp"
+#include "calibration.hpp"
 #include "inferpeak/common.hpp"
 #include "inferpeak/diff.hpp"
 #include "inferpeak/gguf_meta.hpp"
@@ -38,6 +39,7 @@ void print_help() {
               << "  --warmup <N>                      Warmup iterations (default: 5)\n"
               << "  --json <path>                     Export bench_report.v1.json\n"
               << "  --export-profile <path>           Export device_profile.v1 for the selected benchmarked device\n"
+              << "  --calibrate                       Run only the short profile probes and candidate races\n"
               << "  --probe-profile <path>            Calibrate a CUDA, Vulkan, or CPU device without running full suites\n"
               << "  --md <path>                       Export Markdown report\n"
               << "  --html <path>                     Export self-contained interactive HTML report\n"
@@ -80,6 +82,8 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
             opts.list_devices = true;
         } else if (arg == "--quick") {
             opts.quick = true;
+        } else if (arg == "--calibrate") {
+            opts.calibration_only = true;
         } else if (arg == "--cuda-only") {
             opts.run_cuda = true;
             opts.run_vulkan = opts.run_cpu = false;
@@ -137,7 +141,8 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
         } else if (arg == "--probe-profile" || arg == "--profile") {
             const char* v = need_val(arg.c_str());
             if (!v) return false;
-            opts.out_probe_profile = v;
+            opts.out_profile = v;
+            opts.calibration_only = true;
         } else if (arg == "--md") {
             const char* v = need_val("--md");
             if (!v) return false;
@@ -164,6 +169,14 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
     if (opts.quick) {
         if (!opts.explicit_iters) opts.measured_iters = 11;
         if (!explicit_warmup) opts.warmup_iters = 3;
+    }
+    if (opts.calibration_only) {
+        opts.quick = true;
+        opts.warmup_iters = inferpeak::kCalibrationWarmups;
+        opts.measured_iters = inferpeak::kCalibrationSamples;
+        opts.explicit_iters = false;
+        opts.suite_transfer = opts.suite_cache = opts.suite_launch = false;
+        opts.suite_gemm = opts.suite_context = opts.suite_llm = false;
     }
     if (opts.device_index >= 0 && !opts.run_cuda && opts.run_vulkan) {
         if (opts.vulkan_device_filter >= 0 && opts.vulkan_device_filter != opts.device_index) {
@@ -253,43 +266,6 @@ int run_estimate(int argc, char** argv) {
     return 0;
 }
 
-int run_profile_probe(const inferpeak::RunOptions& opts) {
-    using namespace inferpeak;
-    const auto host = probe_host_info();
-    DeviceProfile profile;
-#ifdef INFERPEAK_HAS_CUDA
-    if (opts.run_cuda) {
-        const auto devices = discover_cuda_devices();
-        const auto device = std::find_if(devices.begin(), devices.end(), [&](const auto& dev) {
-            return opts.device_index < 0 || dev.index == opts.device_index;
-        });
-        if (device != devices.end()) profile = probe_cuda_profile(*device, host);
-    }
-#endif
-#ifdef INFERPEAK_HAS_VULKAN
-    if (profile.measured_hbm_bw_gbps <= 0.0 && opts.run_vulkan &&
-        (!opts.run_cuda || opts.device_index < 0 || opts.vulkan_device_filter >= 0)) {
-        profile = probe_vulkan_profile(opts.vulkan_device_filter, host);
-    }
-#endif
-    if (profile.measured_hbm_bw_gbps <= 0.0 && opts.run_cpu && (opts.device_index < 0 || !opts.run_cuda)) {
-        profile = probe_cpu_profile(host);
-    }
-    if (profile.measured_hbm_bw_gbps <= 0.0) {
-        std::cerr << "No profile measurement available for the selected backend(s)";
-        const int selected_index = opts.device_index >= 0 ? opts.device_index : opts.vulkan_device_filter;
-        if (selected_index >= 0) std::cerr << " on device " << selected_index;
-        std::cerr << "\n";
-        return 2;
-    }
-    if (!write_text_file(opts.out_probe_profile, render_device_profile_v1_json(profile))) {
-        std::cerr << "Failed to write device profile to " << opts.out_probe_profile << '\n';
-        return 2;
-    }
-    std::cout << "Wrote device profile for " << profile.device_name << " to " << opts.out_probe_profile << '\n';
-    return 0;
-}
-
 } // namespace
 
 static int run_main(int argc, char** argv) {
@@ -300,7 +276,6 @@ static int run_main(int argc, char** argv) {
     if (!parse_args(argc, argv, opts)) {
         return (argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) ? 0 : 1;
     }
-    if (!opts.out_probe_profile.empty()) return run_profile_probe(opts);
 
     // Offline JSON diff mode (--diff <base.json> <target.json>)
     if (!opts.diff_base_json.empty()) {
@@ -377,6 +352,24 @@ static int run_main(int argc, char** argv) {
         return 0;
     }
 
+    if (opts.calibration_only && !opts.out_profile.empty()) {
+        const auto candidate = std::find_if(report.devices.begin(), report.devices.end(), [&](const auto& d) {
+            return opts.device_index < 0 || !opts.run_cuda || d.backend == BackendKind::Cuda ||
+                   (d.backend == BackendKind::Vulkan && opts.vulkan_device_filter >= 0);
+        });
+        if (candidate == report.devices.end()) {
+            std::cerr << "No device available for the selected profile\n";
+            return 2;
+        }
+        const auto selected = *candidate;
+        report.devices = {selected};
+        opts.run_cuda = selected.backend == BackendKind::Cuda;
+        opts.run_vulkan = selected.backend == BackendKind::Vulkan;
+        opts.run_cpu = selected.backend == BackendKind::Cpu;
+        opts.device_index = selected.index;
+        opts.vulkan_device_filter = selected.index;
+    }
+
     const auto nvml_device = std::find_if(report.devices.begin(), report.devices.end(), [&](const auto& d) {
         // CUDA and Vulkan ordinals can differ, even for the same physical GPU.
         if (opts.device_index >= 0 && opts.run_cuda && d.backend != BackendKind::Cuda) return false;
@@ -402,6 +395,11 @@ static int run_main(int argc, char** argv) {
     report.methodology.l2_flush_buffer_bytes = std::max<uint64_t>(max_l2 * 2ULL, 64ULL * 1024ULL * 1024ULL);
     report.methodology.warmup_iters = opts.warmup_iters;
     report.methodology.measured_iters = opts.measured_iters;
+
+    if (opts.calibration_only) {
+        report.methodology.l2_flush_enabled = false;
+        report.methodology.l2_flush_buffer_bytes = 0;
+    }
 
     int backends_used = 0;
     std::string single_timer = "cpu_chrono";
@@ -477,6 +475,15 @@ static int run_main(int argc, char** argv) {
     check_backend(opts.run_cuda, BackendKind::Cuda, opts.device_index);
     check_backend(opts.run_vulkan, BackendKind::Vulkan, opts.vulkan_device_filter);
     check_backend(opts.run_cpu, BackendKind::Cpu, -1);
+    if (!opts.out_profile.empty() || (opts.calibration_only && opts.run_cpu)) {
+        if (!opts.run_cpu) report.methodology.timer_backend = "hybrid";
+        if (std::none_of(report.devices.begin(), report.devices.end(), [](const auto& d) {
+                return d.backend == BackendKind::Cpu;
+            })) {
+            report.devices.push_back(inferpeak::discover_cpu_devices(report.host).front());
+        }
+        inferpeak::run_cpu_profile_benchmarks(report.host, report);
+    }
 
     for (auto& entry : report.benchmarks) {
         if (entry.status == "pass" && !inferpeak::has_valid_measurement(entry)) {
@@ -557,11 +564,7 @@ static int run_main(int argc, char** argv) {
             std::cerr << "No benchmarked device available for profile export\n";
             return 2;
         }
-        auto profile = inferpeak::make_device_profile(report, *device);
-        inferpeak::probe_cpu_ceilings(report.host, profile);
-#ifdef INFERPEAK_HAS_CUDA
-        if (device->backend == inferpeak::BackendKind::Cuda) inferpeak::probe_pcie_ceilings(*device, profile);
-#endif
+        const auto profile = inferpeak::make_device_profile(report, *device);
         if (!write_text_file(opts.out_profile, inferpeak::render_device_profile_v1_json(profile))) {
             std::cerr << "Failed to write device profile to " << opts.out_profile << "\n";
             return 2;

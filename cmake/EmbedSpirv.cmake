@@ -13,10 +13,16 @@ function(inferpeak_embed_spirv OUTPUT_HEADER)
         get_filename_component(SHADER_ABS "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER}" ABSOLUTE)
         get_filename_component(SHADER_NAME "${SHADER}" NAME_WE)
         set(SPV_FILE "${OUT_DIR}/${SHADER_NAME}.spv")
+        get_source_file_property(VULKAN_TARGET "${SHADER}" INFERPEAK_VULKAN_TARGET)
+        if(NOT VULKAN_TARGET)
+            set(VULKAN_TARGET vulkan1.3)
+        endif()
         add_custom_command(
             OUTPUT "${SPV_FILE}"
-            COMMAND "${GLSLC_EXECUTABLE}" -O --target-env=vulkan1.3 "${SHADER_ABS}" -o "${SPV_FILE}"
+            COMMAND "${GLSLC_EXECUTABLE}" -O --target-env=${VULKAN_TARGET} -MD -MF "${SPV_FILE}.d"
+                    "${SHADER_ABS}" -o "${SPV_FILE}"
             DEPENDS "${SHADER_ABS}"
+            DEPFILE "${SPV_FILE}.d"
             COMMENT "Compiling Vulkan compute shader ${SHADER_NAME}.comp"
             VERBATIM
         )

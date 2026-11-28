@@ -1,11 +1,13 @@
 #include "inferpeak/backend.hpp"
 #include "inferpeak/report.hpp"
 #include "inferpeak/stats.hpp"
+#include "calibration.hpp"
 #include "embedded_shaders.hpp"
 
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -74,11 +76,13 @@ struct VkPhysicalCapability {
     bool has_shader_float16 = false;
     bool has_shader_int8 = false;
     bool has_subgroup_arith = false;
+    bool use_int_dot = false;
+    bool int_dot_needs_extension = false;
     bool has_vulkan_memory_model = false;
     bool has_vulkan_memory_model_dev_scope = false;
 };
 
-VkInstance create_vk_instance() {
+VkInstance create_vk_instance(uint32_t& api_version) {
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "inferpeak";
@@ -99,10 +103,11 @@ VkInstance create_vk_instance() {
             return VK_NULL_HANDLE;
         }
     }
+    api_version = app.apiVersion;
     return inst;
 }
 
-std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
+std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst, uint32_t api_version) {
     std::vector<VkPhysicalCapability> out;
     uint32_t count = 0;
     if (vkEnumeratePhysicalDevices(inst, &count, nullptr) != VK_SUCCESS || count == 0) {
@@ -173,7 +178,15 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
         coop_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
         VkPhysicalDevice16BitStorageFeatures f16s_feat{};
         f16s_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
-        f16s_feat.pNext = cap.has_coop_matrix_ext ? &coop_feat : nullptr;
+        const bool core_int_dot = std::min(api_version, p.apiVersion) >= VK_API_VERSION_1_3;
+        cap.int_dot_needs_extension = !core_int_dot && has_ext(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+        VkPhysicalDeviceShaderIntegerDotProductFeatures dot_feat{};
+        dot_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+        if (cap.has_coop_matrix_ext) f16s_feat.pNext = &coop_feat;
+        if (core_int_dot || cap.int_dot_needs_extension) {
+            dot_feat.pNext = f16s_feat.pNext;
+            f16s_feat.pNext = &dot_feat;
+        }
         VkPhysicalDeviceVulkan12Features vk12_feat{};
         vk12_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         vk12_feat.pNext = &f16s_feat;
@@ -182,6 +195,8 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst) {
         feat2.pNext = &vk12_feat;
         vkGetPhysicalDeviceFeatures2(pd, &feat2);
 
+        cap.info.vk_supports_int_dot = dot_feat.shaderIntegerDotProduct == VK_TRUE;
+        cap.use_int_dot = cap.info.vk_supports_int_dot;
         cap.has_16bit_storage = cap.has_16bit_storage && f16s_feat.storageBuffer16BitAccess;
         cap.has_8bit_storage = cap.has_8bit_storage && vk12_feat.storageBuffer8BitAccess;
         cap.has_shader_float16 = vk12_feat.shaderFloat16;
@@ -323,6 +338,7 @@ public:
         std::vector<const char*> exts;
         const bool use_coop = c.info.cooperative_matrix;
         if (use_coop) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        if (c.use_int_dot && c.int_dot_needs_extension) exts.push_back(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
 
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_feat{};
         coop_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
@@ -336,6 +352,13 @@ public:
         vk12.vulkanMemoryModel = c.has_vulkan_memory_model ? VK_TRUE : VK_FALSE;
         vk12.vulkanMemoryModelDeviceScope = c.has_vulkan_memory_model_dev_scope ? VK_TRUE : VK_FALSE;
         vk12.pNext = use_coop ? &coop_feat : nullptr;
+        VkPhysicalDeviceShaderIntegerDotProductFeatures dot_feat{};
+        dot_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+        dot_feat.shaderIntegerDotProduct = c.use_int_dot ? VK_TRUE : VK_FALSE;
+        if (c.use_int_dot) {
+            dot_feat.pNext = vk12.pNext;
+            vk12.pNext = &dot_feat;
+        }
 
         VkPhysicalDevice16BitStorageFeatures f16s{};
         f16s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
@@ -358,6 +381,7 @@ public:
             if (vkCreateDevice(c.phys, &dci, nullptr, &dev) != VK_SUCCESS) {
                 return false;
             }
+            cap.use_int_dot = false;
             cap.coop_fp16 = {};
             cap.coop_int8 = {};
             cap.info.cooperative_matrix = false;
@@ -604,12 +628,151 @@ double submit_and_time_us(VkContext& ctx, VkCommandBuffer cmd, VkFence fence, Re
     return host_us;
 }
 
+void run_vulkan_calibration(VkContext& ctx, VkCommandBuffer cmd, VkFence fence, RunReport& report) {
+    constexpr uint32_t n = kCalibrationWidth, k = kCalibrationWidth, max_m = 16;
+    constexpr auto input_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    constexpr auto local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const auto& device = ctx.cap.info;
+    constexpr uint32_t layouts[] = {1, 4, 8};
+
+    struct Buffers {
+        VkContext& ctx;
+        VkBuf w, scales, x, y, mat_a, mat_b, mat_c;
+        ~Buffers() {
+            for (auto* b : {&w, &scales, &x, &y, &mat_a, &mat_b, &mat_c}) ctx.free_buffer(*b);
+        }
+    } buf{ctx, {}, {}, {}, {}, {}, {}, {}};
+    auto setup = calibration_entry(device, "setup", "inputs", "Initialize Vulkan calibration inputs", "bytes", 1);
+    if (!ctx.cap.has_subgroup_arith) {
+        setup.status = "skip";
+        setup.expected_skip = true;
+        setup.notes = "Calibration requires subgroup arithmetic in compute shaders";
+        report.benchmarks.push_back(std::move(setup));
+        return;
+    }
+    const bool ready = ctx.alloc_buffer(n * k / 2, input_usage, local, buf.w) &&
+                       ctx.alloc_buffer(n * k / 16, input_usage, local, buf.scales) &&
+                       ctx.alloc_buffer(max_m * k, input_usage, local, buf.x) &&
+                       ctx.alloc_buffer(max_m * n * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, local, buf.y);
+    if (!ready || submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
+            vkCmdFillBuffer(c, buf.w.buf, 0, buf.w.size, 0x55555555u);
+            vkCmdFillBuffer(c, buf.scales.buf, 0, buf.scales.size, 0x3c003c00u);
+            vkCmdFillBuffer(c, buf.x.buf, 0, buf.x.size, 0x07070707u);
+        }, false) <= 0.0) {
+        setup.status = "fail";
+        setup.notes = "Could not initialize Vulkan calibration buffers";
+        report.benchmarks.push_back(std::move(setup));
+        return;
+    }
+
+    const bool int_dot = ctx.cap.use_int_dot;
+    const char* gemv_dtype = int_dot ? "q4_0_int_dot" : "q4_0_scalar";
+    const auto* shader = int_dot ? spv::gemv_calibration_dot_words : spv::gemv_calibration_words;
+    const size_t shader_size = int_dot ? spv::gemv_calibration_dot_size : spv::gemv_calibration_size;
+    const auto dispatch = [](VkCommandBuffer c, const VkPipe& pipe, const auto& push, uint32_t x, uint32_t y) {
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipe);
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &pipe.dset, 0, nullptr);
+        vkCmdPushConstants(c, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdDispatch(c, x, y, 1);
+    };
+    constexpr VkSpecializationMapEntry layout_map{0, 0, sizeof(uint32_t)};
+    std::array<VkPipe, std::size(layouts)> gemv;
+    std::vector<BenchmarkEntry> race;
+    for (size_t i = 0; i < gemv.size(); ++i) {
+        auto e = calibration_entry(device, "gemv_layout", "rows" + std::to_string(layouts[i]),
+                                   "Vulkan quantized GEMV row blocking", gemv_dtype, 1);
+        e.shape["rows_per_wg"] = layouts[i];
+        const VkSpecializationInfo spec{1, &layout_map, sizeof(uint32_t), &layouts[i]};
+        if (gemv[i].create(ctx, shader, shader_size, 4, sizeof(uint32_t), &spec)) {
+            gemv[i].bind_buffers({&buf.w, &buf.scales, &buf.x, &buf.y});
+        } else {
+            e.status = "fail";
+            e.notes = "Could not create Vulkan calibration GEMV pipeline";
+        }
+        race.push_back(std::move(e));
+    }
+    const auto record_gemv = [&](VkCommandBuffer c, size_t i, uint32_t m) {
+        dispatch(c, gemv[i], m, n / layouts[i], m / std::min(m, 4u));
+    };
+    measure_race(race, [&](size_t i) {
+        return submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) { record_gemv(c, i, 1); });
+    });
+    for (auto& e : race) {
+        if (has_valid_measurement(e)) {
+            const auto bytes = buf.w.size + buf.scales.size + k + n * sizeof(float);
+            e.metrics.achieved_bandwidth_gbps = static_cast<double>(bytes) / (e.timing->median * 1000.0);
+            e.notes = "Warm buffers, effective packed input and output bandwidth";
+        }
+        report.benchmarks.push_back(std::move(e));
+    }
+    const auto* best = select_calibration_winner(report, device, "gemv_layout");
+    const bool int8 = ctx.cap.coop_int8.m != 0;
+    const CoopTile tile = int8 ? ctx.cap.coop_int8 : ctx.cap.coop_fp16;
+    if (!best || !tile.m || k % tile.k != 0 || n % tile.n != 0) return;
+    const uint32_t rows = static_cast<uint32_t>(best->shape.at("rows_per_wg"));
+    const size_t winner = std::find(std::begin(layouts), std::end(layouts), rows) - std::begin(layouts);
+
+    const uint32_t padded_m = ((max_m + tile.m - 1) / tile.m) * tile.m;
+    const uint32_t elem_bytes = int8 ? 1 : 2;
+    constexpr VkSpecializationMapEntry tile_map[] = {
+        {0, offsetof(CoopTile, m), sizeof(uint32_t)},
+        {1, offsetof(CoopTile, n), sizeof(uint32_t)},
+        {2, offsetof(CoopTile, k), sizeof(uint32_t)},
+    };
+    const VkSpecializationInfo spec{3, tile_map, sizeof(tile), &tile};
+    VkPipe gemm;
+    const bool coop_ready =
+        ctx.alloc_buffer(padded_m * k * elem_bytes, input_usage, local, buf.mat_a) &&
+        ctx.alloc_buffer(k * n * elem_bytes, input_usage, local, buf.mat_b) &&
+        ctx.alloc_buffer(padded_m * n * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, local, buf.mat_c) &&
+        gemm.create(ctx, int8 ? spv::gemm_coop_int8_words : spv::gemm_coop_fp16_words,
+                    int8 ? spv::gemm_coop_int8_size : spv::gemm_coop_fp16_size, 3, 12, &spec);
+    if (!coop_ready || submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
+            // Expanded copies of the same synthetic values, laid out for the CoopMat micro-kernel.
+            vkCmdFillBuffer(c, buf.mat_a.buf, 0, buf.mat_a.size, int8 ? 0x07070707u : 0x47004700u);
+            vkCmdFillBuffer(c, buf.mat_b.buf, 0, buf.mat_b.size, int8 ? 0xfdfdfdfdu : 0xc200c200u);
+        }, false) <= 0.0) {
+        setup.id += ".coopmat";
+        setup.status = "skip";
+        setup.expected_skip = true;
+        setup.notes = "Could not set up a Vulkan cooperative GEMM crossover";
+        report.benchmarks.push_back(std::move(setup));
+        return;
+    }
+    gemm.bind_buffers({&buf.mat_a, &buf.mat_b, &buf.mat_c});
+    const uint32_t group_n = tile.n * (kCoopWorkgroupSize / device.subgroup_size);
+    for (const uint32_t m : kCrossoverRows) {
+        const auto suffix = "m" + std::to_string(m);
+        std::array pair{
+            calibration_entry(device, "crossover_gemv", suffix, "Vulkan batched Q4 GEMV", gemv_dtype, m),
+            calibration_entry(device, "crossover_gemm", suffix, "Vulkan cooperative GEMM",
+                              int8 ? "int8_coop" : "fp16_coop", m),
+        };
+        pair[0].shape["rows_per_wg"] = rows;
+        const uint32_t groups_m = (m + tile.m - 1) / tile.m;
+        pair[1].shape["padded_m"] = groups_m * tile.m;
+        pair[1].notes = "Expanded weights resident on device; includes full cooperative output tiles";
+        measure_race(pair, [&](size_t i) {
+            return submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
+                if (i == 0) {
+                    record_gemv(c, winner, m);
+                } else {
+                    const uint32_t push[]{m, n, k};
+                    dispatch(c, gemm, push, (n + group_n - 1) / group_n, groups_m);
+                }
+            });
+        });
+        for (auto& e : pair) report.benchmarks.push_back(std::move(e));
+    }
+}
+
 } // namespace
 
 std::vector<DeviceInfo> discover_vulkan_devices() {
-    VkInstance inst = create_vk_instance();
+    uint32_t api_version = 0;
+    VkInstance inst = create_vk_instance(api_version);
     if (!inst) return {};
-    auto caps = enumerate_vk_caps(inst);
+    auto caps = enumerate_vk_caps(inst, api_version);
     std::vector<DeviceInfo> res;
     res.reserve(caps.size());
     for (const auto& c : caps) res.push_back(c.info);
@@ -617,11 +780,11 @@ std::vector<DeviceInfo> discover_vulkan_devices() {
     return res;
 }
 
-static void run_vulkan_benchmarks_impl(const RunOptions& opts, const NvmlSession& nvml, RunReport& report,
-                                       bool profile_only) {
-    VkInstance inst = create_vk_instance();
+void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunReport& report) {
+    uint32_t api_version = 0;
+    VkInstance inst = create_vk_instance(api_version);
     if (!inst) return;
-    auto caps = enumerate_vk_caps(inst);
+    auto caps = enumerate_vk_caps(inst, api_version);
 
     const int warmup = opts.warmup_iters;
     const int iters = opts.measured_iters;
@@ -630,10 +793,10 @@ static void run_vulkan_benchmarks_impl(const RunOptions& opts, const NvmlSession
         if (opts.vulkan_device_filter >= 0 && cap.info.index != opts.vulkan_device_filter) {
             continue;
         }
-        const bool calibrate = profile_only || !opts.out_profile.empty();
-        const bool full_transfer = !profile_only && opts.suite_transfer;
-        const bool full_launch = !profile_only && opts.suite_launch;
-        const bool full_gemm = !profile_only && opts.suite_gemm;
+        const bool profile_probes = opts.calibration_only || !opts.out_profile.empty();
+        const bool full_transfer = opts.suite_transfer;
+        const bool full_launch = opts.suite_launch;
+        const bool full_gemm = opts.suite_gemm;
         VkContext ctx;
         if (!ctx.init(cap)) continue;
 
@@ -655,7 +818,7 @@ static void run_vulkan_benchmarks_impl(const RunOptions& opts, const NvmlSession
         uint64_t flush_bytes = std::min<uint64_t>(64ULL * 1024 * 1024, max_safe_alloc);
         VkBuf flush_src, flush_dst;
         VkPipe pipe_copy;
-        if (full_gemm || (!profile_only && opts.suite_context)) {
+        if (full_gemm || opts.suite_context) {
             ctx.alloc_buffer(flush_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, flush_src);
             ctx.alloc_buffer(flush_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, flush_dst);
             if (flush_src.buf && flush_dst.buf && pipe_copy.create(ctx, spv::copy_vec4_words, spv::copy_vec4_size, 2, 8)) {
@@ -703,8 +866,10 @@ static void run_vulkan_benchmarks_impl(const RunOptions& opts, const NvmlSession
             }
         };
 
+        if (profile_probes || full_gemm) run_vulkan_calibration(ctx, cmd, fence, report);
+
         // (a) Staged transfers and device-local copy bandwidth
-        if (full_transfer || calibrate) {
+        if (full_transfer || profile_probes) {
             const uint64_t limit = full_transfer ? (opts.quick ? 256 : 512) * kMiB : kVulkanBulkTransferBytes;
             const uint64_t capacity = std::min(limit, max_safe_alloc) / kMiB * kMiB;
             const uint64_t bulk = std::min<uint64_t>(kVulkanBulkTransferBytes, capacity);
@@ -793,7 +958,7 @@ static void run_vulkan_benchmarks_impl(const RunOptions& opts, const NvmlSession
         }
 
         // (b) Cache & memory hierarchy ladder
-        if (!profile_only && opts.suite_cache) {
+        if (opts.suite_cache) {
             uint64_t max_ws = std::min<uint64_t>(256ULL * 1024 * 1024, max_safe_alloc);
             VkBuf ws_buf, sink_buf;
             ctx.alloc_buffer(max_ws, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -854,7 +1019,7 @@ static void run_vulkan_benchmarks_impl(const RunOptions& opts, const NvmlSession
         }
 
         // (c) Launch and submission floor
-        if (full_launch || calibrate) {
+        if (full_launch || profile_probes) {
             VkBuf noop_buf;
             ctx.alloc_buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, noop_buf);
             VkPipe pipe_noop;
@@ -907,7 +1072,7 @@ static void run_vulkan_benchmarks_impl(const RunOptions& opts, const NvmlSession
         }
 
         // (d) Prefill GEMM
-        if (full_gemm || calibrate) {
+        if (full_gemm || profile_probes) {
             struct GemmShape { uint32_t M, N, K; const char* tag; };
             std::vector<GemmShape> gemms{{512, 2048, 2048, "512x2048x2048"}};
             if (full_gemm) {
@@ -1234,9 +1399,9 @@ static void run_vulkan_benchmarks_impl(const RunOptions& opts, const NvmlSession
         }
 
         auto roof = reduce_vulkan_roofline(report, cap.info);
-        if (profile_only && roof.measured_peak_bw_gbps > 0.0) report.devices.push_back(cap.info);
         for (auto& d : report.devices) {
             if (d.backend == BackendKind::Vulkan && d.index == cap.info.index) {
+                d.cooperative_matrix = ctx.cap.info.cooperative_matrix;
                 d.peak_bandwidth_gbps = roof.measured_peak_bw_gbps;
                 d.peak_tflops_fp16 = roof.measured_peak_tflops_fp16;
                 d.peak_tflops_fp32 = roof.measured_peak_tflops_fp32;
@@ -1247,30 +1412,9 @@ static void run_vulkan_benchmarks_impl(const RunOptions& opts, const NvmlSession
         ctx.free_buffer(flush_src);
         ctx.free_buffer(flush_dst);
         vkDestroyFence(ctx.dev, fence, nullptr);
-        if (profile_only && !report.devices.empty()) break;
     }
 
     vkDestroyInstance(inst, nullptr);
-}
-
-void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunReport& report) {
-    run_vulkan_benchmarks_impl(opts, nvml, report, false);
-}
-
-DeviceProfile probe_vulkan_profile(int device_index, const HostInfo& host) {
-    RunOptions opts;
-    opts.vulkan_device_filter = device_index;
-    opts.quick = true;
-    opts.warmup_iters = 1;
-    opts.measured_iters = 3;
-    RunReport report;
-    report.generated_at = utc_now_iso8601();
-    report.host = host;
-    run_vulkan_benchmarks_impl(opts, NvmlSession{""}, report, true);
-    if (report.devices.empty()) return {};
-    auto profile = make_device_profile(report, report.devices.front());
-    probe_cpu_ceilings(host, profile);
-    return profile;
 }
 
 } // namespace inferpeak

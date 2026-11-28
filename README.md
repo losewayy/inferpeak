@@ -28,7 +28,9 @@ ctest --test-dir build --output-on-failure
 
 Mostly tested on Windows with CUDA (`sm_120`) and Vulkan.
 
-Use `--probe-profile device_profile.json` for standalone CUDA, Vulkan, or CPU calibration. For example, `inferpeak --backend vulkan --device 1 --probe-profile device_profile.json` calibrates Vulkan device 1. `--export-profile device_profile.json` uses the same Vulkan measurements as the benchmark report and adds short calibration probes for any omitted suites required by the profile. `inferpeak estimate --profile device_profile.json` reads an existing profile.
+Use `inferpeak --backend vulkan --device 1 --calibrate --export-profile device_profile.json --json bench_report.json` to run only the short profile probes and keep their benchmark measurements. `--probe-profile device_profile.json` is shorthand for `--calibrate --export-profile device_profile.json`. A normal run with `--export-profile` also records these races and fills in short probes for omitted suites. `inferpeak estimate --profile device_profile.json` reads an existing profile.
+
+CUDA selects the lowest-median Q4 GEMV layout and prefill tile. The Q8 layout race is recorded alongside it. Vulkan selects the lowest-median Q4 rows-per-workgroup layout, using packed integer dot products when available. The crossover is the first tested batch where tiled GEMM is faster, or zero when no measured point wins or cooperative GEMM is unavailable. The CUDA Graph recommendation compares eager submission and graph replay over the same 1,000 no-op nodes.
 
 Vulkan transfer bandwidth uses one-way staged copies of 64 MiB (or the largest available smaller size). Transfer latency averages the 4 KiB upload and download GPU times, with submit-to-fence timing on queues without usable timestamps. On integrated GPUs, the `pcie_*` fields describe copies through shared system memory. Cooperative matrix throughput is zero when the required types are unavailable, including on the Radeon 610M proprietary driver where the reported support causes a crash.
 

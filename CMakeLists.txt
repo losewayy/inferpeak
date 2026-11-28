@@ -83,8 +83,14 @@ if(INFERPEAK_ENABLE_VULKAN)
                 src/vulkan/shaders/gemm_coop_fp16.comp
                 src/vulkan/shaders/gemm_coop_int8.comp
                 src/vulkan/shaders/gemv_q.comp
+                src/vulkan/shaders/gemv_calibration.comp
+                src/vulkan/shaders/gemv_calibration_dot.comp
                 src/vulkan/shaders/gqa_decode.comp
                 src/vulkan/shaders/gated_deltanet.comp
+            )
+            set_source_files_properties(
+                src/vulkan/shaders/gemv_calibration.comp src/vulkan/shaders/gemv_calibration_dot.comp
+                PROPERTIES INFERPEAK_VULKAN_TARGET vulkan1.1
             )
             set(EMBEDDED_SPV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_shaders.hpp")
             inferpeak_embed_spirv("${EMBEDDED_SPV_HEADER}" ${VULKAN_SHADERS})

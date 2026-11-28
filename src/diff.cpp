@@ -377,6 +377,7 @@ bool load_bench_report_v1_json(const std::string& json_text, RunReport& out, std
                 if (auto* v = dv.get("sm_count")) d.sm_count = static_cast<int>(v->num(0));
                 if (auto* v = dv.get("subgroup_size")) d.subgroup_size = static_cast<int>(v->num(0));
                 if (auto* v = dv.get("cooperative_matrix")) d.cooperative_matrix = v->boolean(false);
+                if (auto* v = dv.get("vk_supports_int_dot")) d.vk_supports_int_dot = v->boolean(false);
                 if (auto* v = dv.get("peak_tflops_fp16")) d.peak_tflops_fp16 = v->num(0);
                 if (auto* v = dv.get("peak_bandwidth_gbps")) d.peak_bandwidth_gbps = v->num(0);
                 out.devices.push_back(std::move(d));
@@ -418,6 +419,7 @@ bool load_bench_report_v1_json(const std::string& json_text, RunReport& out, std
             }
             if (auto* mt = bv.get("metrics"); mt && mt->is_obj()) {
                 if (auto* v = mt->get("compute_path"); v && v->is_str()) e.metrics.extra_strings["compute_path"] = v->str();
+                if (auto* v = mt->get("probe"); v && v->is_str()) e.metrics.extra_strings["probe"] = v->str();
                 if (auto* v = mt->get("achieved_tflops"); v && v->is_num()) e.metrics.achieved_tflops = v->num();
                 if (auto* v = mt->get("achieved_bandwidth_gbps"); v && v->is_num()) e.metrics.achieved_bandwidth_gbps = v->num();
                 if (auto* v = mt->get("theoretical_ceiling_pct"); v && v->is_num()) e.metrics.theoretical_ceiling_pct = v->num();
@@ -505,6 +507,11 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
         !read("recommend_cuda_graph", p.recommend_cuda_graph) || !read("mmq_crossover_m", p.mmq_crossover_m) ||
         !read("preferred_gemv_warps", p.preferred_gemv_warps) ||
         !read("preferred_gemv_rows_per_warp", p.preferred_gemv_rows_per_warp) ||
+        !read("preferred_mmq_tile_m", p.preferred_mmq_tile_m, false) ||
+        !read("preferred_mmq_tile_n", p.preferred_mmq_tile_n, false) ||
+        !read("preferred_vk_gemv_rows", p.preferred_vk_gemv_rows, false) ||
+        !read("vk_supports_int_dot", p.vk_supports_int_dot, false) ||
+        !read("calibrated", p.calibrated, false) ||
         !read("host_ram_mb", p.host_ram_mb, false) || !read("cpu_ddr_bw_gbps", p.cpu_ddr_bw_gbps, false) ||
         !read("cpu_q4_gemv_gbps", p.cpu_q4_gemv_gbps, false) || !read("pcie_h2d_gbps", p.pcie_h2d_gbps, false) ||
         !read("pcie_d2h_gbps", p.pcie_d2h_gbps, false) || !read("pcie_latency_us", p.pcie_latency_us, false)) return false;

@@ -1,0 +1,5 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+#define USE_INTEGER_DOT
+#include "gemv_calibration.glsl"
