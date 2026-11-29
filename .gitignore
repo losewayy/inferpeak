@@ -1,10 +1,14 @@
-build/
+/build*/
+.pytest_cache/
+*.egg-info/
 out/
 cmake-build-*/
 .vs/
 .vscode/
 *.exe
 *.dll
+*.pyd
+*.so
 *.pdb
 *.ilk
 *.exp
@@ -13,6 +17,7 @@ cmake-build-*/
 *.o
 *.spv
 *.json
+!/tests/fixtures/*.json
 *.md.bak
 !README.md
 !CHANGELOG.md

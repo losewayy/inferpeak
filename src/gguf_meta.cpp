@@ -1,4 +1,5 @@
 #include "inferpeak/gguf_meta.hpp"
+#include "ggml_geometry.hpp"
 
 #include <cstring>
 #include <iterator>
@@ -16,21 +17,6 @@
 
 namespace inferpeak {
 namespace {
-struct GgmlType { const char* name; uint32_t block, bytes; };
-// GGML type IDs index the table. Empty slots are retired encodings.
-constexpr GgmlType types[] = {
-    {"F32", 1, 4}, {"F16", 1, 2}, {"Q4_0", 32, 18}, {"Q4_1", 32, 20}, {}, {},
-    {"Q5_0", 32, 22}, {"Q5_1", 32, 24}, {"Q8_0", 32, 34}, {"Q8_1", 32, 36},
-    {"Q2_K", 256, 84}, {"Q3_K", 256, 110}, {"Q4_K", 256, 144}, {"Q5_K", 256, 176},
-    {"Q6_K", 256, 210}, {"Q8_K", 256, 292}, {"IQ2_XXS", 256, 66}, {"IQ2_XS", 256, 74},
-    {"IQ3_XXS", 256, 98}, {"IQ1_S", 256, 50}, {"IQ4_NL", 32, 18}, {"IQ3_S", 256, 110},
-    {"IQ2_S", 256, 82}, {"IQ4_XS", 256, 136}, {"I8", 1, 1}, {"I16", 1, 2}, {"I32", 1, 4},
-    {"I64", 1, 8}, {"F64", 1, 8}, {"IQ1_M", 256, 56}, {"BF16", 1, 2}, {}, {}, {},
-    {"TQ1_0", 256, 54}, {"TQ2_0", 256, 66}, {}, {}, {}, {"MXFP4", 32, 17},
-    {"NVFP4", 64, 36}, {"Q1_0", 128, 18}, {"Q2_0", 64, 18}, {"F8_E4M3", 1, 1},
-};
-constexpr GgmlType pq2_0{"PQ2_0", 128, 34};
-constexpr GgmlType ptq1_0{"PTQ1_0", 128, 28};
 // GGUF key/value types (strings and arrays are variable-length).
 constexpr unsigned value_sizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
 
@@ -162,7 +148,7 @@ bool model_parameter(std::string_view key) {
     return suffix == "block_count" || suffix == "embedding_length" || suffix == "vocab_size" ||
            suffix == "nextn_predict_layers" || suffix == "attention.shared_kv_layers" ||
            suffix == "num_kv_shared_layers" || suffix == "attention.num_kv_shared_layers" ||
-           suffix == "attention.sliding_window_pattern" || suffix == "attention.key_length_swa" ||
+           suffix == "attention.sliding_window" || suffix == "attention.sliding_window_pattern" || suffix == "attention.key_length_swa" ||
            suffix == "attention.value_length_swa" || suffix == "head_dim_swa" ||
            suffix == "attention.head_dim_swa" ||
            suffix == "expert_count" || suffix == "expert_used_count" ||
@@ -170,6 +156,8 @@ bool model_parameter(std::string_view key) {
            suffix == "full_attention_interval" || suffix == "attention.head_count" ||
            suffix == "attention.head_count_kv" || suffix == "attention.key_length" ||
            suffix == "attention.value_length" || suffix == "attention.recurrent_layers" ||
+           suffix == "attention.kv_lora_rank" || suffix == "attention.key_length_mla" ||
+           suffix == "attention.value_length_mla" ||
            suffix.substr(0, 4) == "ssm.";
 }
 
@@ -205,8 +193,7 @@ GgufMeta load_gguf_meta(const std::string& path) {
         if (!rank || rank > 4) invalid("invalid tensor rank for " + tensor.name);
         for (uint64_t d = 0; d < rank; ++d) tensor.dimensions.push_back(reader.number(8));
         const auto id = reader.number(4);
-        const GgmlType type = id == 142 ? pq2_0 : id == 143 ? ptq1_0 :
-                              id < std::size(types) ? types[id] : GgmlType{};
+        const auto type = ggml_type(id);
         if (!type.name) {
             invalid("unsupported GGML type " + std::to_string(id) + " for " + tensor.name);
         }

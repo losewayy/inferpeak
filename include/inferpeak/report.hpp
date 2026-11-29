@@ -13,13 +13,15 @@ bool benchmark_run_succeeded(const RunReport& report);
 
 inline constexpr uint64_t kVulkanSmallTransferBytes = 4 * 1024;
 inline constexpr uint64_t kVulkanBulkTransferBytes = 64 * 1024 * 1024;
-RooflineDiagnostic reduce_vulkan_roofline(const RunReport& report, const DeviceInfo& device);
+void resolve_calibration(RunReport& report);
 
 struct GgufMeta;
 struct ModelEstimate;
 
 const BenchmarkEntry* select_calibration_winner(const RunReport& report, const DeviceInfo& device,
                                                 std::string_view probe);
+const DeviceInfo* select_profile_device(const RunReport& report, const RunOptions& options);
+bool import_mmq_measurements(RunReport& report, const DeviceInfo& target, const RunReport& offline);
 DeviceProfile make_device_profile(const RunReport& report, const DeviceInfo& device);
 std::string render_device_profile_v1_json(const DeviceProfile& profile);
 bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::string& err);

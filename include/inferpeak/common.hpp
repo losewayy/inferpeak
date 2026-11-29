@@ -28,6 +28,8 @@ enum class BackendKind {
     Cuda,
     Vulkan,
     Cpu,
+    Pytorch,
+    Triton,
 };
 
 inline const char* to_string(BackendKind b) {
@@ -35,6 +37,8 @@ inline const char* to_string(BackendKind b) {
         case BackendKind::Cuda: return "cuda";
         case BackendKind::Vulkan: return "vulkan";
         case BackendKind::Cpu: return "cpu";
+        case BackendKind::Pytorch: return "pytorch";
+        case BackendKind::Triton: return "triton";
     }
     return "cpu";
 }
@@ -149,6 +153,8 @@ struct BenchmarkEntry {
     int device_index = 0;
     std::string dtype;
     std::map<std::string, int64_t> shape;
+    std::optional<std::vector<int64_t>> shape_dimensions;
+    std::string device_uuid;
     std::optional<TimingStats> timing;
     BenchmarkMetrics metrics;
     std::string status = "pass"; // pass | fail | skip
@@ -180,6 +186,7 @@ struct DeviceInfo {
     std::string runtime_version;
     std::string compute_capability;
     uint64_t l2_cache_bytes = 0;
+    bool l2_size_heuristic = false;
     double vram_total_mb = 0.0;
     int sm_count = 0;
     int subgroup_size = 0;
@@ -222,32 +229,15 @@ struct MethodologyInfo {
     std::string timer_backend = "hybrid";
 };
 
-struct RooflineDiagnostic {
-    BackendKind backend = BackendKind::Cpu;
-    int device_index = 0;
-    std::string device_name;
-    double measured_peak_bw_gbps = 0.0;
-    double measured_peak_tflops_fp16 = 0.0;
-    double measured_peak_tflops_fp32 = 0.0;
-    double measured_peak_tops_int8 = 0.0;
-    double ridge_point_fp16 = 0.0; // FLOP/byte
-    double ridge_point_fp32 = 0.0;
-    double dma_startup_latency_us = 0.0;
-    double dma_asymp_bw_gbps = 0.0;
-    double dma_d2h_bw_gbps = 0.0;
-    double launch_floor_us = 0.0;
-    double graph_replay_us = 0.0;
-};
+struct MmqMeasurement {
+    std::string dtype;
+    int m = 0, n = 0, k = 0;
+    int candidate_id = -1, shared_bytes = 0;
+    bool l2_resident = false;
+    double median_us = 0.0;
+    std::string stable_candidate_id;
 
-struct RunReport {
-    std::string generated_at;
-    std::string command_line;
-    HostInfo host;
-    std::vector<DeviceInfo> devices;
-    NvmlTelemetrySummary nvml;
-    MethodologyInfo methodology;
-    std::vector<RooflineDiagnostic> rooflines;
-    std::vector<BenchmarkEntry> benchmarks;
+    bool operator==(const MmqMeasurement&) const = default;
 };
 
 struct DeviceProfile {
@@ -260,13 +250,28 @@ struct DeviceProfile {
     int sm_count = 0;
     double vram_total_mb = 0.0; // MiB, like DeviceInfo
     double measured_hbm_bw_gbps = 0.0;
+    double measured_vram_copy_bw_gbps = 0.0;
     double measured_l2_bw_gbps = 0.0;
     uint64_t empirical_l1_kb = 0;
     uint64_t empirical_l2_bytes = 0;
     uint64_t reported_l2_bytes = 0;
+    uint64_t heuristic_l2_bytes = 0;
+
+    uint64_t l2_size_bytes() const {
+        return empirical_l2_bytes ? empirical_l2_bytes : reported_l2_bytes ? reported_l2_bytes : heuristic_l2_bytes;
+    }
+
+    const char* l2_size_source() const {
+        if (empirical_l2_bytes) return "empirical";
+        if (reported_l2_bytes) return "reported";
+        return heuristic_l2_bytes ? "heuristic" : "unavailable";
+    }
+
     double measured_fp16_tc_tflops = 0.0;
     double measured_int8_tc_tflops = 0.0;
-    double measured_fp32_tflops = 0.0; // CPU prefill fallback
+    double measured_fp32_tflops = 0.0;
+    double measured_bf16_tc_tflops = 0.0;
+    double measured_dp4a_tops = 0.0;
     double measured_dp4a_gemv_gbps = 0.0;
     double launch_floor_us = 0.0;
     double graph_replay_us = 0.0;
@@ -279,12 +284,26 @@ struct DeviceProfile {
     int preferred_vk_gemv_rows = 0;
     bool vk_supports_int_dot = false;
     bool calibrated = false;
+    std::vector<MmqMeasurement> mmq_measurements;
     double host_ram_mb = 0.0; // MiB, like HostInfo::ram_mb
     double cpu_ddr_bw_gbps = 0.0;
     double cpu_q4_gemv_gbps = 0.0;
     double pcie_h2d_gbps = 0.0;
     double pcie_d2h_gbps = 0.0;
     double pcie_latency_us = 0.0;
+    double pcie_h2d_latency_us = 0.0;
+    double pcie_d2h_latency_us = 0.0;
+};
+
+struct RunReport {
+    std::string generated_at;
+    std::string command_line;
+    HostInfo host;
+    std::vector<DeviceInfo> devices;
+    NvmlTelemetrySummary nvml;
+    MethodologyInfo methodology;
+    std::vector<DeviceProfile> device_profiles;
+    std::vector<BenchmarkEntry> benchmarks;
 };
 
 struct RunOptions {
@@ -301,6 +320,7 @@ struct RunOptions {
     bool suite_llm = true;
     bool quick = false;
     bool calibration_only = false;
+    std::string mmq_measurements_file;
     bool list_devices = false;
     int warmup_iters = 5;
     int measured_iters = 25;

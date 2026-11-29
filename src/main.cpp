@@ -41,6 +41,7 @@ void print_help() {
               << "  --export-profile <path>           Export device_profile.v1 for the selected benchmarked device\n"
               << "  --calibrate                       Run only the short profile probes and candidate races\n"
               << "  --probe-profile <path>            Calibrate a CUDA, Vulkan, or CPU device without running full suites\n"
+              << "  --mmq-measurements <bench.json>   Import offline FusionRT INT8 MMQ timings for the same CUDA device\n"
               << "  --md <path>                       Export Markdown report\n"
               << "  --html <path>                     Export self-contained interactive HTML report\n"
               << "  --compare <base.json>             Run and compare against baseline JSON\n"
@@ -143,6 +144,10 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
             if (!v) return false;
             opts.out_profile = v;
             opts.calibration_only = true;
+        } else if (arg == "--mmq-measurements") {
+            const char* v = need_val("--mmq-measurements");
+            if (!v) return false;
+            opts.mmq_measurements_file = v;
         } else if (arg == "--md") {
             const char* v = need_val("--md");
             if (!v) return false;
@@ -177,6 +182,10 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
         opts.explicit_iters = false;
         opts.suite_transfer = opts.suite_cache = opts.suite_launch = false;
         opts.suite_gemm = opts.suite_context = opts.suite_llm = false;
+    }
+    if (!opts.mmq_measurements_file.empty() && (!opts.run_cuda || opts.out_profile.empty())) {
+        std::cerr << "--mmq-measurements requires a CUDA backend and a profile output\n";
+        return false;
     }
     if (opts.device_index >= 0 && !opts.run_cuda && opts.run_vulkan) {
         if (opts.vulkan_device_filter >= 0 && opts.vulkan_device_filter != opts.device_index) {
@@ -485,6 +494,24 @@ static int run_main(int argc, char** argv) {
         inferpeak::run_cpu_profile_benchmarks(report.host, report);
     }
 
+    const auto* profile_device = opts.out_profile.empty() ? nullptr : inferpeak::select_profile_device(report, opts);
+    if (!opts.mmq_measurements_file.empty()) {
+        if (!profile_device || profile_device->backend != BackendKind::Cuda) {
+            std::cerr << "No benchmarked CUDA device available for MMQ profile export\n";
+            return 2;
+        }
+        inferpeak::RunReport offline;
+        std::string error;
+        if (!inferpeak::load_bench_report_v1_file(opts.mmq_measurements_file, offline, error)) {
+            std::cerr << "Cannot import MMQ measurements: " << error << '\n';
+            return 2;
+        }
+        if (!inferpeak::import_mmq_measurements(report, *profile_device, offline)) {
+            std::cerr << "No compatible production MMQ timings for the selected CUDA device\n";
+            return 2;
+        }
+    }
+
     for (auto& entry : report.benchmarks) {
         if (entry.status == "pass" && !inferpeak::has_valid_measurement(entry)) {
             entry.status = "fail";
@@ -495,15 +522,10 @@ static int run_main(int argc, char** argv) {
             entry.status = "fail";
         }
     }
-    const auto measured_device = [&](const inferpeak::DeviceInfo& device) {
-        return std::any_of(report.benchmarks.begin(), report.benchmarks.end(), [&](const auto& entry) {
-            return entry.backend == device.backend && entry.device_index == device.index &&
-                   inferpeak::has_valid_measurement(entry);
-        });
-    };
     const bool has_measurements = std::any_of(report.benchmarks.begin(), report.benchmarks.end(),
                                               inferpeak::has_valid_measurement);
     const bool run_succeeded = inferpeak::benchmark_run_succeeded(report);
+    inferpeak::resolve_calibration(report);
 
     if (nvml.is_available()) {
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -552,19 +574,11 @@ static int run_main(int argc, char** argv) {
         return 2;
     }
     if (!opts.out_profile.empty() && run_succeeded) {
-        const auto selected_backend = opts.run_cuda ? BackendKind::Cuda :
-                                      opts.run_vulkan ? BackendKind::Vulkan : BackendKind::Cpu;
-        const auto device = std::find_if(report.devices.begin(), report.devices.end(), [&](const auto& dev) {
-            if (opts.device_index >= 0 && (dev.backend != selected_backend || dev.index != opts.device_index)) return false;
-            return measured_device(dev) && std::any_of(report.rooflines.begin(), report.rooflines.end(), [&](const auto& roof) {
-                return roof.backend == dev.backend && roof.device_index == dev.index;
-            });
-        });
-        if (device == report.devices.end()) {
+        if (!profile_device) {
             std::cerr << "No benchmarked device available for profile export\n";
             return 2;
         }
-        const auto profile = inferpeak::make_device_profile(report, *device);
+        const auto& profile = report.device_profiles.at(profile_device - report.devices.data());
         if (!write_text_file(opts.out_profile, inferpeak::render_device_profile_v1_json(profile))) {
             std::cerr << "Failed to write device profile to " << opts.out_profile << "\n";
             return 2;

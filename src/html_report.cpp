@@ -1,4 +1,7 @@
 #include "inferpeak/report.hpp"
+#include "report_format.hpp"
+
+#include <cmath>
 
 #include <sstream>
 #include <string>
@@ -21,66 +24,46 @@ std::string html_escape(const std::string& s) {
     return out;
 }
 
-// Escape `</` so embedded JSON inside <script> cannot prematurely close the tag.
+// Keep report text out of the HTML parser, including script end tags and comment delimiters.
 std::string script_safe_json(const std::string& raw) {
     std::string out;
-    out.reserve(raw.size() + 16);
-    for (size_t i = 0; i < raw.size(); ++i) {
-        if (raw[i] == '/' && i > 0 && raw[i - 1] == '<') {
-            out.push_back('\\');
-        }
-        out.push_back(raw[i]);
+    out.reserve(raw.size());
+    for (char c : raw) {
+        if (c == '<') out += "\\u003c";
+        else out += c;
     }
     return out;
 }
 
-std::string render_rooflines_json(const RunReport& report) {
-    std::ostringstream oss;
-    oss << "[";
-    for (size_t i = 0; i < report.rooflines.size(); ++i) {
-        const auto& r = report.rooflines[i];
-        if (i > 0) oss << ",";
-        oss << "{\"backend\":\"" << to_string(r.backend) << "\""
-            << ",\"device_index\":" << r.device_index
-            << ",\"tag\":\"" << to_string(r.backend) << ":" << r.device_index << "\""
-            << ",\"name\":\"" << html_escape(r.device_name) << "\""
-            << ",\"peak_bw\":" << r.measured_peak_bw_gbps
-            << ",\"peak_fp16\":" << r.measured_peak_tflops_fp16
-            << ",\"peak_fp32\":" << r.measured_peak_tflops_fp32
-            << ",\"ridge_fp16\":" << r.ridge_point_fp16
-            << ",\"ridge_fp32\":" << r.ridge_point_fp32
-            << ",\"dma_t0\":" << r.dma_startup_latency_us
-            << ",\"dma_bw\":" << r.dma_asymp_bw_gbps
-            << ",\"launch_us\":" << r.launch_floor_us
-            << "}";
-    }
-    oss << "]";
-    return oss.str();
+std::string json_number(std::optional<double> value) {
+    return value && std::isfinite(*value) ? std::to_string(*value) : "null";
 }
 
 std::string render_diff_json(const DiffReport* diff) {
     if (!diff) return "null";
     std::ostringstream oss;
-    oss << "{\"base_label\":\"" << html_escape(diff->base_label) << "\""
-        << ",\"target_label\":\"" << html_escape(diff->target_label) << "\""
+    oss << "{\"base_label\":\"" << json_escape(diff->base_label) << "\""
+        << ",\"target_label\":\"" << json_escape(diff->target_label) << "\""
         << ",\"improved\":" << diff->improved_count
         << ",\"regressed\":" << diff->regressed_count
         << ",\"neutral\":" << diff->neutral_count
-        << ",\"geomean_speedup\":" << diff->geomean_speedup
+        << ",\"ambiguous\":" << diff->ambiguous_count
+        << ",\"unavailable\":" << diff->unavailable_count
+        << ",\"geomean_speedup\":" << json_number(diff->geomean_speedup)
         << ",\"rows\":[";
     for (size_t i = 0; i < diff->rows.size(); ++i) {
         const auto& r = diff->rows[i];
         if (i > 0) oss << ",";
-        oss << "{\"id\":\"" << html_escape(r.id) << "\""
-            << ",\"device\":\"" << html_escape(r.device_tag) << "\""
-            << ",\"suite\":\"" << html_escape(r.suite) << "\""
-            << ",\"name\":\"" << html_escape(r.name) << "\""
-            << ",\"base_us\":" << (r.base_median_us ? std::to_string(*r.base_median_us) : "null")
-            << ",\"curr_us\":" << (r.target_median_us ? std::to_string(*r.target_median_us) : "null")
-            << ",\"delta_pct\":" << (r.delta_pct ? std::to_string(*r.delta_pct) : "null")
-            << ",\"speedup\":" << (r.speedup ? std::to_string(*r.speedup) : "null")
-            << ",\"status\":\"" << html_escape(r.status) << "\""
-            << ",\"shift\":\"" << html_escape(r.bottleneck_shift) << "\"}";
+        oss << "{\"id\":\"" << json_escape(r.id) << "\""
+            << ",\"device\":\"" << json_escape(r.device_tag) << "\""
+            << ",\"suite\":\"" << json_escape(r.suite) << "\""
+            << ",\"name\":\"" << json_escape(r.name) << "\""
+            << ",\"base_us\":" << json_number(r.base_median_us)
+            << ",\"curr_us\":" << json_number(r.target_median_us)
+            << ",\"delta_pct\":" << json_number(r.delta_pct)
+            << ",\"speedup\":" << json_number(r.speedup)
+            << ",\"status\":\"" << json_escape(r.status) << "\""
+            << ",\"shift\":\"" << json_escape(r.bottleneck_shift) << "\"}";
     }
     oss << "]}";
     return oss.str();
@@ -90,7 +73,6 @@ std::string render_diff_json(const DiffReport* diff) {
 
 std::string render_html_report(const RunReport& report, const DiffReport* opt_diff) {
     std::string report_json = script_safe_json(render_bench_report_v1_json(report));
-    std::string rooflines_json = script_safe_json(render_rooflines_json(report));
     std::string diff_json = script_safe_json(render_diff_json(opt_diff));
 
     std::ostringstream html;
@@ -134,7 +116,7 @@ std::string render_html_report(const RunReport& report, const DiffReport* opt_di
   .tooltip {
     position: fixed; pointer-events: none; background: rgba(13,17,23,0.95);
     border: 1px solid var(--accent); border-radius: 6px; padding: 7px 10px;
-    font-size: 11px; color: var(--text); display: none; z-index: 100; max-width: 300px;
+    font-size: 11px; color: var(--text); display: none; z-index: 100; max-width: 300px; white-space: pre-line; overflow-wrap: anywhere;
   }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th, td { padding: 7px 9px; border-bottom: 1px solid var(--border); text-align: left; }
@@ -172,12 +154,13 @@ std::string render_html_report(const RunReport& report, const DiffReport* opt_di
 
   <div class="charts">
     <div class="chart-card">
-      <h2>1. Multi-Device Roofline (Log-Log AI vs TFLOP/s)</h2>
-      <div class="chart-desc">Dashed ceilings show measured BW slope &amp; FP16 compute peak; points mark GEMM/GEMV/Context kernels.</div>
+      <h2>1. Multi-Device Roofline (Log-Log)</h2>
+      <div class="chart-desc">Points show measured kernels. Dashed lines show the available FP16, FP32 and BF16 ceilings.</div>
+      <div class="chart-desc" id="rooflineStatus"></div>
       <canvas id="cRoofline"></canvas>
     </div>
     <div class="chart-card">
-      <h2>2. Transfer Ladder (4KB &rarr; 512MB)</h2>
+      <h2>2. Transfer Ladder</h2>
       <div class="chart-desc">Host/Device transfer bandwidth (GB/s) across payload sizes exposing DMA startup latency vs asymptotic link speed.</div>
       <canvas id="cTransfer"></canvas>
     </div>
@@ -208,7 +191,7 @@ std::string render_html_report(const RunReport& report, const DiffReport* opt_di
       <thead><tr>
         <th>Device</th><th>Suite</th><th>Case</th><th>Dtype</th>
         <th class="num">Median (us)</th><th class="num">IQR (us)</th><th class="num">P95 (us)</th>
-        <th class="num">BW (GB/s)</th><th class="num">TFLOP/s</th><th class="num">AI</th><th class="num">Decode tok/s</th><th>Diagnosis</th>
+        <th class="num">BW (GB/s)</th><th class="num">TFLOP/s or TOP/s</th><th class="num">AI</th><th class="num">Decode tok/s</th><th>Diagnosis</th>
       </tr></thead>
       <tbody></tbody>
     </table>
@@ -218,7 +201,6 @@ std::string render_html_report(const RunReport& report, const DiffReport* opt_di
 
 <script>
 const REPORT = )HTML" << report_json << R"HTML(;
-const ROOFLINES = )HTML" << rooflines_json << R"HTML(;
 const DIFF = )HTML" << diff_json << R"HTML(;
 
 const PALETTE = {
@@ -227,18 +209,44 @@ const PALETTE = {
   "vulkan:1": "#bc8cff",
   "cpu:0": "#d29922"
 };
-function devColor(tag, idx) {
-  if (PALETTE[tag]) return PALETTE[tag];
-  const fallback = ["#39c5cf", "#f778ba", "#ffa657", "#79c0ff"];
-  return fallback[idx % fallback.length];
-}
+const fallbackColors = ["#39c5cf", "#f778ba", "#ffa657", "#79c0ff"];
+const deviceColors = new Map(REPORT.hardware.devices.map((device, i) => {
+  const tag = device.backend + ":" + device.index;
+  return [tag, PALETTE[tag] ?? fallbackColors[i % fallbackColors.length]];
+}));
+function devColor(tag) { return deviceColors.get(tag) ?? fallbackColors[0]; }
 
 let activeDevice = "all";
 let activeSuite = "all";
 let searchQuery = "";
 const tip = document.getElementById("tip");
 
+function timingUs(timing, field = "median") {
+  const value = timing?.[field];
+  if (!Number.isFinite(value) || value < 0) return null;
+  const us = timing.unit === "ns" ? value / 1000 :
+             timing.unit === "ms" ? value * 1000 :
+             timing.unit === "us" ? value : NaN;
+  return Number.isFinite(us) ? us : null;
+}
 function devTag(b) { return b.backend + ":" + (b.device_index ?? 0); }
+
+function textElement(tag, value, className = "") {
+  const element = document.createElement(tag);
+  element.className = className;
+  element.textContent = value;
+  return element;
+}
+
+function appendCells(row, values, className = "") {
+  for (const value of values) row.appendChild(textElement("td", value, className));
+}
+
+function positive(value) { return Number.isFinite(value) && value > 0; }
+function fixed(value, digits) { return Number.isFinite(value) ? value.toFixed(digits) : "-"; }
+function measured(value, digits, unit) {
+  return positive(value) ? value.toFixed(digits) + " " + unit : "unavailable";
+}
 
 function initHeader() {
   const h = REPORT.hardware.host;
@@ -252,17 +260,32 @@ function initHeader() {
   const cards = document.getElementById("devCards");
   const pills = document.getElementById("devPills");
   const tags = ["all"];
-  REPORT.hardware.devices.forEach((d, i) => {
+  REPORT.hardware.devices.forEach(d => {
     const tag = d.backend + ":" + d.index;
     tags.push(tag);
-    const rf = ROOFLINES.find(r => r.tag === tag);
+    const rf = REPORT.roofline_by_device.find(r => devTag(r) === tag);
     const card = document.createElement("div");
     card.className = "card";
-    card.innerHTML = `<h3 style="color:${devColor(tag, i)}">[${tag}] ${d.name}</h3>
-      <div class="kv">Vendor: <b>${d.vendor || "-"}</b> | Driver: <b>${d.driver_version || "-"}</b><br>
-      Mem: <b>${Math.round(d.vram_total_mb || 0)} MB</b> | L2: <b>${((d.l2_cache_bytes||0)/1048576).toFixed(1)} MB</b><br>
-      Peak BW: <b>${(rf?.peak_bw || d.peak_bandwidth_gbps || 0).toFixed(1)} GB/s</b> | Peak FP16: <b>${(rf?.peak_fp16 || d.peak_tflops_fp16 || 0).toFixed(2)} TFLOP/s</b><br>
-      Ridge AI: <b>${(rf?.ridge_fp16 || 0).toFixed(1)} FLOP/B</b> | Launch Floor: <b>${(rf?.launch_us || 0).toFixed(2)} us</b></div>`;
+    const title = textElement("h3", `[${tag}] ${d.name}`);
+    title.style.color = devColor(tag);
+    card.appendChild(title);
+    const details = document.createElement("div");
+    details.className = "kv";
+    for (const fields of [
+      [["Vendor", d.vendor || "-"], ["Driver", d.driver_version || "-"]],
+      [["Mem", measured(d.vram_total_mb, 0, "MiB")],
+       ["L2", measured(rf?.l2_size_bytes / 1048576, 1, rf?.l2_size_source && rf.l2_size_source !== "unavailable" ? "MiB (" + rf.l2_size_source + ")" : "MiB")]],
+      [[d.backend === "cpu" ? "RAM BW" : "HBM BW", measured(rf?.hbm_bw_gbs, 1, "GB/s")], ["L2 BW", measured(rf?.l2_bw_gbs, 1, "GB/s")]],
+      [["Peak FP16", measured(rf?.fp16_tflops, 2, "TFLOP/s")], ["Peak FP32", measured(rf?.fp32_tflops, 2, "TFLOP/s")]],
+      [["Launch Floor", measured(rf?.launch_floor_us, 2, "us")], ["Memory model", rf?.memory_model ?? "unavailable"]]
+    ]) {
+      const line = document.createElement("div");
+      fields.forEach(([label, value], index) => {
+        line.append((index ? " | " : "") + label + ": ", textElement("b", value));
+      });
+      details.appendChild(line);
+    }
+    card.appendChild(details);
     cards.appendChild(card);
   });
 
@@ -304,7 +327,7 @@ function attachHover(canvas, points) {
       tip.style.display = "block";
       tip.style.left = (e.clientX + 12) + "px";
       tip.style.top = (e.clientY + 12) + "px";
-      tip.innerHTML = best.label;
+      tip.replaceChildren(textElement("b", best.title), document.createTextNode("\n" + best.details));
     } else {
       tip.style.display = "none";
     }
@@ -340,143 +363,182 @@ function visibleBenchmarks() {
   });
 }
 
+function paddedDomain(logValues) {
+  if (!logValues.length) return null;
+  let min = Infinity, max = -Infinity;
+  for (const value of logValues) {
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+  }
+  const padding = Math.max(0.10, (max - min) * 0.06);
+  return [min - padding, max + padding];
+}
+
+function logScale(domain, start, end) {
+  return value => start + (value - domain[0]) * (end - start) / (domain[1] - domain[0]);
+}
+
+function logTicks(domain, scale, format) {
+  return [0.12, 0.31, 0.5, 0.69, 0.88].map(fraction => {
+    const logValue = domain[0] + (domain[1] - domain[0]) * fraction;
+    return { pos: scale(logValue), text: format(10 ** logValue) };
+  });
+}
+
+function axisNumber(value) { return Number(value.toPrecision(2)).toString(); }
+
+function axisBytes(value) {
+  for (const [size, unit] of [[2 ** 30, "GiB"], [2 ** 20, "MiB"], [2 ** 10, "KiB"]]) {
+    if (value >= size) return axisNumber(value / size) + " " + unit;
+  }
+  return axisNumber(value) + " B";
+}
+
+function unavailable(canvas, ctx, message) {
+  ctx.fillStyle = "#8b949e";
+  ctx.font = "13px monospace";
+  ctx.fillText(message, 18, 35);
+  attachHover(canvas, []);
+}
+
 function drawRoofline() {
   const c = document.getElementById("cRoofline");
   const { ctx, w, h } = setupCanvas(c);
-  const pad = { l: 54, r: 18, t: 24, b: 36 };
-  const minX = Math.log10(0.25), maxX = Math.log10(2048);
-  const minY = Math.log10(0.01), maxY = Math.log10(120);
-  const sx = v => pad.l + ((Math.log10(Math.max(0.25, v)) - minX) / (maxX - minX)) * (w - pad.l - pad.r);
-  const sy = v => h - pad.b - ((Math.log10(Math.max(0.01, v)) - minY) / (maxY - minY)) * (h - pad.t - pad.b);
+  const pad = { l: 68, r: 24, t: 24, b: 36 };
+  const samples = visibleBenchmarks().filter(b =>
+    b.status === "pass" && positive(b.metrics?.arithmetic_intensity_flops_per_byte) && positive(b.metrics?.achieved_tflops));
+  const rfs = REPORT.roofline_by_device.filter(r => activeDevice === "all" || devTag(r) === activeDevice);
+  const engines = [
+    ["FP16", "fp16_tflops", [6, 3]],
+    ["FP32", "fp32_tflops", [2, 3]],
+    ["BF16", "bf16_tflops", [8, 3, 2, 3]],
+    ["INT8", "int8_tops", [9, 4], "TOP/s"],
+    ["DP4A", "dp4a_tops", [3, 5], "TOP/s"]
+  ];
+  const curves = [];
+  const status = document.getElementById("rooflineStatus");
+  status.replaceChildren();
+  rfs.forEach(r => {
+    const tag = devTag(r);
+    const bandwidth = positive(r.hbm_bw_gbs) ? Math.log10(r.hbm_bw_gbs) - 3 : null;
+    const rates = engines.map(([name, key, dash, unit = "TFLOP/s"]) => {
+      const peak = r[key];
+      if (positive(peak)) curves.push({ tag, peak: Math.log10(peak), bandwidth, dash });
+      return name + " " + measured(peak, 2, unit);
+    });
+    status.appendChild(textElement("div", tag + " · " + rates.join(" · ")));
+  });
 
-  const xT = [0.5, 2, 8, 32, 128, 512].map(v => ({ pos: sx(v), text: String(v) }));
-  const yT = [0.02, 0.1, 1, 10, 50].map(v => ({ pos: sy(v), text: String(v) }));
-  drawAxes(ctx, w, h, pad, xT, yT, "AI (FLOP/B)", "TFLOP/s");
+  const xValues = samples.map(b => Math.log10(b.metrics.arithmetic_intensity_flops_per_byte));
+  const yValues = samples.map(b => Math.log10(b.metrics.achieved_tflops));
+  for (const curve of curves) {
+    if (curve.bandwidth !== null) xValues.push(curve.peak - curve.bandwidth);
+    yValues.push(curve.peak);
+  }
+  const computeOnly = !xValues.length && curves.length > 0;
+  const xDomain = computeOnly ? [-1, 2] : paddedDomain(xValues);
+  if (!xDomain || !yValues.length) {
+    unavailable(c, ctx, "Roofline unavailable for the selected devices");
+    return;
+  }
+  for (const curve of curves) {
+    if (curve.bandwidth !== null) yValues.push(Math.min(curve.peak, xDomain[0] + curve.bandwidth));
+  }
+  const yDomain = paddedDomain(yValues);
+  const sx = logScale(xDomain, pad.l, w - pad.r);
+  const sy = logScale(yDomain, h - pad.b, pad.t);
+  drawAxes(ctx, w, h, pad, logTicks(xDomain, sx, axisNumber), logTicks(yDomain, sy, axisNumber),
+           computeOnly ? "AI (ops/B), reference range" : "AI (ops/B)", "TFLOP/s or TOP/s");
 
-  const rfs = ROOFLINES.filter(r => activeDevice === "all" || r.tag === activeDevice);
-  rfs.forEach((r, idx) => {
-    const col = devColor(r.tag, idx);
-    const peak = Math.max(r.peak_fp16, r.peak_fp32, 0.05);
-    const bw = Math.max(r.peak_bw, 1);
-    ctx.strokeStyle = col;
-    ctx.setLineDash([5, 4]);
+  for (const curve of curves) {
+    ctx.strokeStyle = devColor(curve.tag);
+    ctx.setLineDash(curve.dash);
     ctx.lineWidth = 1.6;
     ctx.beginPath();
-    for (let i = 0; i <= 60; ++i) {
-      const ai = Math.pow(10, minX + (maxX - minX) * (i / 60));
-      const p = Math.min(peak, (ai * bw) / 1000.0);
-      const px = sx(ai), py = sy(p);
-      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-    }
+    const start = curve.bandwidth === null ? curve.peak : Math.min(curve.peak, xDomain[0] + curve.bandwidth);
+    ctx.moveTo(sx(xDomain[0]), sy(start));
+    if (curve.bandwidth !== null)
+      ctx.lineTo(sx(curve.peak - curve.bandwidth), sy(curve.peak));
+    ctx.lineTo(sx(xDomain[1]), sy(curve.peak));
     ctx.stroke();
-    ctx.setLineDash([]);
-    if (r.ridge_fp16 > 0) {
-      ctx.fillStyle = col;
-      ctx.beginPath(); ctx.arc(sx(r.ridge_fp16), sy(peak), 4.5, 0, Math.PI*2); ctx.fill();
-    }
-  });
-
-  const pts = [];
-  visibleBenchmarks().forEach((b, idx) => {
-    const ai = b.metrics?.arithmetic_intensity_flops_per_byte;
-    const tf = b.metrics?.achieved_tflops;
-    if (!ai || !tf || ai <= 0 || tf <= 0) return;
+  }
+  ctx.setLineDash([]);
+  const points = samples.map(b => {
+    const ai = b.metrics.arithmetic_intensity_flops_per_byte;
+    const tf = b.metrics.achieved_tflops;
     const tag = devTag(b);
-    const col = devColor(tag, idx);
-    const px = sx(ai), py = sy(tf);
-    ctx.fillStyle = col;
-    ctx.beginPath(); ctx.arc(px, py, 3.8, 0, Math.PI*2); ctx.fill();
-    pts.push({ x: px, y: py, label: `<b>[${tag}] ${b.name}</b><br>AI: ${ai.toFixed(1)} FLOP/B<br>Perf: ${tf.toFixed(3)} TFLOP/s<br>Med: ${b.timing?.median?.toFixed(2)} us` });
+    const integer = b.dtype === "int8" || b.dtype === "int8_tc" || b.dtype?.endsWith("_dp4a") ||
+      ["dp4a", "mma.sync.int8"].includes(b.metrics?.compute_path);
+    const x = sx(Math.log10(ai)), y = sy(Math.log10(tf));
+    ctx.fillStyle = devColor(tag);
+    ctx.beginPath(); ctx.arc(x, y, 3.8, 0, Math.PI * 2); ctx.fill();
+    return { x, y, title: `[${tag}] ${b.name}`,
+             details: `AI: ${ai.toFixed(1)} ${integer ? "ops/B" : "FLOP/B"}\nPerf: ${tf.toFixed(3)} ${integer ? "TOP/s" : "TFLOP/s"}\nMed: ${fixed(timingUs(b.timing), 2)} us` };
   });
-  attachHover(c, pts);
+  attachHover(c, points);
 }
 
-function drawTransfer() {
-  const c = document.getElementById("cTransfer");
+function drawBandwidthLadder(canvasId, suite, sizeKey, xLabel, group, emptyMessage) {
+  const c = document.getElementById(canvasId);
   const { ctx, w, h } = setupCanvas(c);
-  const pad = { l: 54, r: 18, t: 24, b: 36 };
-  const minX = Math.log10(4096), maxX = Math.log10(512*1024*1024);
-  const data = visibleBenchmarks().filter(b => b.suite === "transfer" && b.shape?.bytes && b.metrics?.achieved_bandwidth_gbps);
-  const maxBW = Math.max(10, ...data.map(b => b.metrics.achieved_bandwidth_gbps));
-  const minY = Math.log10(0.05), maxY = Math.log10(maxBW * 1.4);
-  const sx = v => pad.l + ((Math.log10(Math.max(4096, v)) - minX) / (maxX - minX)) * (w - pad.l - pad.r);
-  const sy = v => h - pad.b - ((Math.log10(Math.max(0.05, v)) - minY) / (maxY - minY)) * (h - pad.t - pad.b);
+  const pad = { l: 68, r: 24, t: 24, b: 36 };
+  const data = visibleBenchmarks().filter(b => b.status === "pass" && b.suite === suite &&
+    positive(b.shape?.[sizeKey]) && positive(b.metrics?.achieved_bandwidth_gbps));
+  if (!data.length) {
+    unavailable(c, ctx, emptyMessage);
+    return;
+  }
+  const xDomain = paddedDomain(data.map(b => Math.log10(b.shape[sizeKey])));
+  const yDomain = paddedDomain(data.map(b => Math.log10(b.metrics.achieved_bandwidth_gbps)));
+  const sx = logScale(xDomain, pad.l, w - pad.r);
+  const sy = logScale(yDomain, h - pad.b, pad.t);
+  drawAxes(ctx, w, h, pad, logTicks(xDomain, sx, axisBytes), logTicks(yDomain, sy, axisNumber), xLabel, "GB/s");
 
-  const xT = [[4096,"4K"],[65536,"64K"],[1048576,"1M"],[16777216,"16M"],[268435456,"256M"]].map(p => ({pos: sx(p[0]), text: p[1]}));
-  const yT = [0.1, 1, 10, 100, 500].filter(v => v <= maxBW * 1.3).map(v => ({pos: sy(v), text: String(v)}));
-  drawAxes(ctx, w, h, pad, xT, yT, "Payload Size", "GB/s");
-
-  const groups = {};
-  data.forEach(b => {
-    const kind = b.id.split(".").slice(0,3).join(".");
-    if (!groups[kind]) groups[kind] = [];
-    groups[kind].push(b);
-  });
-  const pts = [];
-  Object.entries(groups).forEach(([k, arr], gi) => {
-    arr.sort((a,b) => a.shape.bytes - b.shape.bytes);
-    const col = devColor(devTag(arr[0]), gi);
-    ctx.strokeStyle = col;
-    ctx.lineWidth = k.includes("vram") ? 2.2 : 1.4;
-    ctx.globalAlpha = k.includes("pageable") ? 0.5 : 0.92;
+  const groups = new Map();
+  for (const b of data) {
+    const key = group(b);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(b);
+  }
+  const points = [];
+  for (const [key, measurements] of groups) {
+    measurements.sort((a, b) => a.shape[sizeKey] - b.shape[sizeKey]);
+    const color = devColor(devTag(measurements[0]));
+    ctx.strokeStyle = ctx.fillStyle = color;
+    ctx.lineWidth = key.includes("vram") ? 2.2 : 1.4;
+    ctx.globalAlpha = key.includes("pageable") ? 0.5 : 0.92;
     ctx.beginPath();
-    arr.forEach((b, i) => {
-      const px = sx(b.shape.bytes), py = sy(b.metrics.achieved_bandwidth_gbps);
-      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-      pts.push({ x: px, y: py, label: `<b>[${devTag(b)}] ${b.name}</b><br>BW: ${b.metrics.achieved_bandwidth_gbps.toFixed(2)} GB/s<br>Med: ${b.timing.median.toFixed(2)} us` });
+    measurements.forEach((b, i) => {
+      const bw = b.metrics.achieved_bandwidth_gbps;
+      const x = sx(Math.log10(b.shape[sizeKey])), y = sy(Math.log10(bw));
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      ctx.fillRect(x - 2.5, y - 2.5, 5, 5);
+      points.push({ x, y, title: `[${devTag(b)}] ${b.name}`,
+                    details: `BW: ${bw.toFixed(2)} GB/s\nMed: ${fixed(timingUs(b.timing), 2)} us` });
     });
     ctx.stroke();
     ctx.globalAlpha = 1;
-  });
-  attachHover(c, pts);
+  }
+  attachHover(c, points);
+}
+
+function drawTransfer() {
+  drawBandwidthLadder("cTransfer", "transfer", "bytes", "Payload Size",
+    b => devTag(b) + " " + b.id.split(".").slice(1, 3).join("."), "Transfer bandwidth unavailable");
 }
 
 function drawCache() {
-  const c = document.getElementById("cCache");
-  const { ctx, w, h } = setupCanvas(c);
-  const pad = { l: 54, r: 18, t: 24, b: 36 };
-  const data = visibleBenchmarks().filter(b => b.suite === "cache" && b.shape?.working_set_bytes && b.metrics?.achieved_bandwidth_gbps);
-  const minX = Math.log10(4096), maxX = Math.log10(512*1024*1024);
-  const maxBW = Math.max(100, ...data.map(b => b.metrics.achieved_bandwidth_gbps));
-  const minY = Math.log10(10), maxY = Math.log10(maxBW * 1.3);
-  const sx = v => pad.l + ((Math.log10(Math.max(4096, v)) - minX) / (maxX - minX)) * (w - pad.l - pad.r);
-  const sy = v => h - pad.b - ((Math.log10(Math.max(10, v)) - minY) / (maxY - minY)) * (h - pad.t - pad.b);
-
-  const xT = [[4096,"4K"],[65536,"64K"],[1048576,"1M"],[16777216,"16M"],[268435456,"256M"]].map(p => ({pos: sx(p[0]), text: p[1]}));
-  const yT = [20, 100, 500, 2000, 8000].filter(v => v <= maxBW * 1.2).map(v => ({pos: sy(v), text: String(v)}));
-  drawAxes(ctx, w, h, pad, xT, yT, "Working Set", "GB/s");
-
-  const byDev = {};
-  data.forEach(b => {
-    const tag = devTag(b);
-    if (!byDev[tag]) byDev[tag] = [];
-    byDev[tag].push(b);
-  });
-  const pts = [];
-  Object.entries(byDev).forEach(([tag, arr], idx) => {
-    arr.sort((a,b) => a.shape.working_set_bytes - b.shape.working_set_bytes);
-    const col = devColor(tag, idx);
-    ctx.strokeStyle = col;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    arr.forEach((b, i) => {
-      const px = sx(b.shape.working_set_bytes), py = sy(b.metrics.achieved_bandwidth_gbps);
-      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-      ctx.fillStyle = col; ctx.fillRect(px - 2.5, py - 2.5, 5, 5);
-      pts.push({ x: px, y: py, label: `<b>[${tag}] ${b.name}</b><br>BW: ${b.metrics.achieved_bandwidth_gbps.toFixed(1)} GB/s<br>Med: ${b.timing.median.toFixed(2)} us` });
-    });
-    ctx.stroke();
-  });
-  attachHover(c, pts);
+  drawBandwidthLadder("cCache", "cache", "working_set_bytes", "Working Set",
+    b => devTag(b) + (b.id.includes(".cache.l1.") ? " L1" : ""), "Cache bandwidth unavailable");
 }
 
 function drawContext() {
   const c = document.getElementById("cContext");
   const { ctx, w, h } = setupCanvas(c);
   const pad = { l: 54, r: 18, t: 24, b: 36 };
-  const data = visibleBenchmarks().filter(b => b.suite === "context" && b.shape?.seq_len && b.timing?.median);
+  const data = visibleBenchmarks().filter(b => b.suite === "context" && b.shape?.seq_len && positive(timingUs(b.timing)));
   const minX = Math.log10(512), maxX = Math.log10(65536);
-  const maxUs = Math.max(100, ...data.map(b => b.timing.median));
+  const maxUs = Math.max(100, ...data.map(b => timingUs(b.timing)));
   const minY = Math.log10(10), maxY = Math.log10(maxUs * 1.4);
   const sx = v => pad.l + ((Math.log10(Math.max(512, v)) - minX) / (maxX - minX)) * (w - pad.l - pad.r);
   const sy = v => h - pad.b - ((Math.log10(Math.max(10, v)) - minY) / (maxY - minY)) * (h - pad.t - pad.b);
@@ -492,18 +554,19 @@ function drawContext() {
     groups[kind].push(b);
   });
   const pts = [];
-  Object.entries(groups).forEach(([k, arr], gi) => {
+  Object.entries(groups).forEach(([k, arr]) => {
     arr.sort((a,b) => a.shape.seq_len - b.shape.seq_len);
     const isGdn = k.endsWith("GDN");
-    const col = devColor(devTag(arr[0]), gi);
+    const col = devColor(devTag(arr[0]));
     ctx.strokeStyle = col;
     ctx.setLineDash(isGdn ? [4, 3] : []);
     ctx.lineWidth = 2;
     ctx.beginPath();
     arr.forEach((b, i) => {
-      const px = sx(b.shape.seq_len), py = sy(b.timing.median);
+      const px = sx(b.shape.seq_len), py = sy(timingUs(b.timing));
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-      pts.push({ x: px, y: py, label: `<b>${k} seq=${b.shape.seq_len}</b><br>Med: ${b.timing.median.toFixed(2)} us<br>BW: ${(b.metrics?.achieved_bandwidth_gbps||0).toFixed(1)} GB/s` });
+      pts.push({ x: px, y: py, title: `${k} seq=${b.shape.seq_len}`,
+                 details: `Med: ${timingUs(b.timing).toFixed(2)} us\nBW: ${measured(b.metrics?.achieved_bandwidth_gbps, 1, "GB/s")}` });
     });
     ctx.stroke();
     ctx.setLineDash([]);
@@ -513,7 +576,7 @@ function drawContext() {
 
 function renderTables() {
   const tbody = document.querySelector("#benchTable tbody");
-  tbody.innerHTML = "";
+  tbody.replaceChildren();
   const q = searchQuery.toLowerCase();
   const rows = visibleBenchmarks().filter(b => {
     if (activeSuite !== "all" && b.suite !== activeSuite) return false;
@@ -526,35 +589,33 @@ function renderTables() {
     let bcls = "b-bw";
     if (bn === "compute_bound") bcls = "b-compute";
     else if (bn === "launch_bound") bcls = "b-launch";
-    tr.innerHTML = `<td>${devTag(b)}</td><td>${b.suite}</td><td>${b.name}</td><td>${b.dtype||"-"}</td>
-      <td class="num">${b.timing ? b.timing.median.toFixed(2) : "-"}</td>
-      <td class="num">${b.timing ? b.timing.iqr.toFixed(2) : "-"}</td>
-      <td class="num">${b.timing ? b.timing.p95.toFixed(2) : "-"}</td>
-      <td class="num">${b.metrics?.achieved_bandwidth_gbps != null ? b.metrics.achieved_bandwidth_gbps.toFixed(2) : "-"}</td>
-      <td class="num">${b.metrics?.achieved_tflops != null ? b.metrics.achieved_tflops.toFixed(3) : "-"}</td>
-      <td class="num">${b.metrics?.arithmetic_intensity_flops_per_byte != null ? b.metrics.arithmetic_intensity_flops_per_byte.toFixed(1) : "-"}</td>
-      <td class="num">${b.metrics?.decode_tok_per_s != null ? b.metrics.decode_tok_per_s.toFixed(1) : "-"}</td>
-      <td><span class="badge ${bcls}">${bn}</span></td>`;
+    appendCells(tr, [devTag(b), b.suite, b.name, b.dtype || "-"]);
+    appendCells(tr, [
+      fixed(timingUs(b.timing), 2), fixed(timingUs(b.timing, "iqr"), 2), fixed(timingUs(b.timing, "p95"), 2),
+      fixed(b.metrics?.achieved_bandwidth_gbps, 2), fixed(b.metrics?.achieved_tflops, 3),
+      fixed(b.metrics?.arithmetic_intensity_flops_per_byte, 1), fixed(b.metrics?.decode_tok_per_s, 1)
+    ], "num");
+    tr.insertCell().appendChild(textElement("span", bn, "badge " + bcls));
     tbody.appendChild(tr);
   });
 
   if (DIFF) {
     document.getElementById("diffSection").style.display = "block";
     document.getElementById("diffSummary").textContent =
-      `Improved: ${DIFF.improved} | Regressed: ${DIFF.regressed} | Neutral: ${DIFF.neutral} | Geomean Speedup: ${DIFF.geomean_speedup.toFixed(3)}x`;
+      `Improved: ${DIFF.improved} | Regressed: ${DIFF.regressed} | Neutral: ${DIFF.neutral} | Ambiguous: ${DIFF.ambiguous} | Unavailable: ${DIFF.unavailable} | Geomean speedup: ${DIFF.geomean_speedup === null ? "—" : fixed(DIFF.geomean_speedup, 3) + "x"}`;
     const dtbody = document.querySelector("#diffTable tbody");
-    dtbody.innerHTML = "";
+    dtbody.replaceChildren();
     DIFF.rows.forEach(r => {
       if (activeDevice !== "all" && r.device !== activeDevice) return;
       if (activeSuite !== "all" && r.suite !== activeSuite) return;
       const tr = document.createElement("tr");
       const cls = r.status === "improved" ? "b-bw" : (r.status === "regressed" ? "b-reg" : "b-launch");
-      tr.innerHTML = `<td>${r.device}</td><td>${r.suite}</td><td>${r.name}</td>
-        <td class="num">${r.base_us != null ? r.base_us.toFixed(2) : "-"}</td>
-        <td class="num">${r.curr_us != null ? r.curr_us.toFixed(2) : "-"}</td>
-        <td class="num">${r.delta_pct != null ? ((r.delta_pct>=0?"+":"")+r.delta_pct.toFixed(1)+"%") : "-"}</td>
-        <td class="num">${r.speedup != null ? r.speedup.toFixed(2)+"x" : "-"}</td>
-        <td><span class="badge ${cls}">${r.status}</span></td><td>${r.shift}</td>`;
+      appendCells(tr, [r.device, r.suite, r.name]);
+      const delta = r.delta_pct == null ? "-" : (r.delta_pct >= 0 ? "+" : "") + fixed(r.delta_pct, 1) + "%";
+      appendCells(tr, [fixed(r.base_us, 2), fixed(r.curr_us, 2), delta,
+                       r.speedup == null ? "-" : fixed(r.speedup, 2) + "x"], "num");
+      tr.insertCell().appendChild(textElement("span", r.status, "badge " + cls));
+      appendCells(tr, [r.shift]);
       dtbody.appendChild(tr);
     });
   }

@@ -284,6 +284,7 @@ std::vector<VkPhysicalCapability> enumerate_vk_caps(VkInstance inst, uint32_t ap
         cap.info.runtime_version = "Vulkan " + fmt_vk_version(p.apiVersion);
         cap.info.compute_capability = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? "Discrete" : "Integrated";
         cap.info.vram_total_mb = static_cast<double>(dev_local) / (1024.0 * 1024.0);
+        cap.info.l2_size_heuristic = true;
         cap.info.l2_cache_bytes = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? (32ULL * 1024 * 1024) : (4ULL * 1024 * 1024);
         cap.info.subgroup_size = static_cast<int>(sg_props.subgroupSize);
         cap.info.cooperative_matrix = cap.coop_fp16.m || cap.coop_int8.m;
@@ -871,13 +872,14 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
         // (a) Staged transfers and device-local copy bandwidth
         if (full_transfer || profile_probes) {
             const uint64_t limit = full_transfer ? (opts.quick ? 256 : 512) * kMiB : kVulkanBulkTransferBytes;
-            const uint64_t capacity = std::min(limit, max_safe_alloc) / kMiB * kMiB;
-            const uint64_t bulk = std::min<uint64_t>(kVulkanBulkTransferBytes, capacity);
+            const uint64_t budget = std::min(limit, max_safe_alloc);
+            const uint64_t bulk = std::min(kVulkanBulkTransferBytes, budget / kMiB * kMiB);
             std::vector<uint64_t> sizes = full_transfer
                 ? std::vector<uint64_t>{kVulkanSmallTransferBytes, 16 * 1024, 64 * 1024, 256 * 1024,
                                         kMiB, 4 * kMiB, 16 * kMiB, kVulkanBulkTransferBytes, 256 * kMiB}
                 : std::vector<uint64_t>{kVulkanSmallTransferBytes, kVulkanBulkTransferBytes};
             if (full_transfer && !opts.quick) sizes.push_back(512 * kMiB);
+            if (!full_transfer) sizes.insert(sizes.begin() + 1, 16 * kMiB);
             if (!std::binary_search(sizes.begin(), sizes.end(), bulk) && bulk > kVulkanSmallTransferBytes) {
                 sizes.insert(std::lower_bound(sizes.begin(), sizes.end(), bulk), bulk);
             }
@@ -889,29 +891,49 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             const auto host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             const auto forbid = discrete ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : VkMemoryPropertyFlagBits{};
             const bool staging_type = ctx.find_mem_type(UINT32_MAX, host_memory, forbid) != UINT32_MAX;
-            if (staging_type) ctx.alloc_buffer(capacity, usage, host_memory, stage, true, forbid);
-            ctx.alloc_buffer(capacity, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, dev_a);
-            ctx.alloc_buffer(capacity, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, dev_b);
-            if (stage.mapped) std::memset(stage.mapped, 0x3C, capacity);
-            const bool ready = dev_a.buf && dev_b.buf && capacity > 0 &&
-                submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
-                    vkCmdFillBuffer(c, dev_a.buf, 0, capacity, 0x3C3C3C3Cu);
-                    vkCmdFillBuffer(c, dev_b.buf, 0, capacity, 0x3C3C3C3Cu);
-                }, false) > 0.0;
-            if (!stage.mapped) {
+            const auto capacity = allocate_probe_ladder(sizes, [&](uint64_t bytes) {
+                if (bytes > budget) return ProbeAllocation::MemoryLimit;
+                if (ctx.alloc_buffer(bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, dev_a) &&
+                    ctx.alloc_buffer(bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, dev_b))
+                    return ProbeAllocation::Ready;
+                ctx.free_buffer(dev_a);
+                ctx.free_buffer(dev_b);
+                return ProbeAllocation::MemoryLimit;
+            }).bytes;
+            const auto staging_capacity = staging_type ? allocate_probe_ladder(sizes, [&](uint64_t bytes) {
+                if (bytes <= capacity && ctx.alloc_buffer(bytes, usage, host_memory, stage, true, forbid))
+                    return ProbeAllocation::Ready;
+                ctx.free_buffer(stage);
+                return ProbeAllocation::MemoryLimit;
+            }).bytes : 0;
+            if (stage.mapped) std::memset(stage.mapped, 0x3C, staging_capacity);
+            const bool ready = capacity && submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
+                vkCmdFillBuffer(c, dev_a.buf, 0, capacity, 0x3C3C3C3Cu);
+                vkCmdFillBuffer(c, dev_b.buf, 0, capacity, 0x3C3C3C3Cu);
+            }, false) > 0.0;
+            if (!staging_type) {
                 record_skip("transfer", "stage.unavailable", "Host staging",
-                            staging_type ? "Could not allocate or map Vulkan staging memory" :
-                                           "No suitable host-coherent system memory for staging", !staging_type);
+                            "No suitable host-coherent system memory for staging", true);
             }
 
             const int transfer_iters = full_transfer ? iters : opts.probe_iters(3, 5);
             for (const uint64_t bytes : sizes) {
                 const auto label = format_bytes_label(bytes);
-                if (bytes > capacity || !ready) {
-                    record_skip("transfer", "unavailable." + label, "Transfer probes " + label,
-                                bytes > capacity ? "Transfer size exceeds the device buffer limit" :
-                                                   "Could not initialize device-local transfer buffers", bytes > capacity);
+                const auto unavailable = [&](const char* kind, const char* name, bool optional, const char* reason) {
+                    auto e = entry("transfer", std::string(kind) + "." + label, std::string(name) + " " + label, "bytes");
+                    e.shape["bytes"] = static_cast<int64_t>(bytes);
+                    mark_probe_unavailable(e, optional, reason);
+                    report.benchmarks.push_back(std::move(e));
+                };
+                if (!ready || bytes > capacity) {
+                    unavailable("unavailable", "Transfer probes", ready,
+                                bytes > capacity ? "Could not allocate device-local transfer buffers" :
+                                                   "Could not initialize device-local transfer buffers");
                     continue;
+                }
+                if (staging_type && bytes > staging_capacity) {
+                    unavailable("stage.unavailable", "Host staging", staging_capacity > 0,
+                                "Could not allocate or map Vulkan staging memory");
                 }
                 auto measure_transfer = [&](const char* kind, const char* name, uint64_t traffic, auto&& record) {
                     std::vector<double> samples;
@@ -930,7 +952,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     report.benchmarks.push_back(std::move(e));
                 };
                 const VkBufferCopy whole{0, 0, bytes};
-                if (stage.mapped) {
+                if (bytes <= staging_capacity) {
                     measure_transfer("h2d_stage", "Stage H2D", bytes, [&](VkCommandBuffer c) {
                         vkCmdCopyBuffer(c, stage.buf, dev_a.buf, 1, &whole);
                     });
@@ -938,12 +960,12 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                         vkCmdCopyBuffer(c, dev_a.buf, stage.buf, 1, &whole);
                     });
                 }
-                if (full_transfer || bytes == bulk) {
+                if (full_transfer || bytes == capacity) {
                     measure_transfer("vram_d2d", "VRAM D2D", 2 * bytes, [&](VkCommandBuffer c) {
                         vkCmdCopyBuffer(c, dev_a.buf, dev_b.buf, 1, &whole);
                     });
                 }
-                if (full_transfer && stage.mapped) {
+                if (full_transfer && bytes <= staging_capacity) {
                     measure_transfer("bidir", "Bidir H2D+D2H", bytes, [&](VkCommandBuffer c) {
                         const VkBufferCopy first{0, 0, bytes / 2};
                         const VkBufferCopy second{bytes / 2, bytes / 2, bytes / 2};
@@ -959,10 +981,18 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
 
         // (b) Cache & memory hierarchy ladder
         if (opts.suite_cache) {
-            uint64_t max_ws = std::min<uint64_t>(256ULL * 1024 * 1024, max_safe_alloc);
+            const std::vector<uint64_t> ws_sizes = {
+                4 * 1024, 16 * 1024, 64 * 1024, 256 * 1024,
+                kMiB, 4 * kMiB, 16 * kMiB, 64 * kMiB, 128 * kMiB, 256 * kMiB
+            };
             VkBuf ws_buf, sink_buf;
-            ctx.alloc_buffer(max_ws, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, ws_buf);
+            const auto max_ws = allocate_probe_ladder(ws_sizes, [&](uint64_t bytes) {
+                if (bytes <= max_safe_alloc && ctx.alloc_buffer(bytes,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, ws_buf)) return ProbeAllocation::Ready;
+                ctx.free_buffer(ws_buf);
+                return ProbeAllocation::MemoryLimit;
+            }).bytes;
             ctx.alloc_buffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, sink_buf);
             VkPipe pipe_cache;
             if (ws_buf.buf && sink_buf.buf && pipe_cache.create(ctx, spv::cache_ladder_words, spv::cache_ladder_size, 2, 8)) {
@@ -970,17 +1000,14 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                 const bool initialized = submit_and_time_us(ctx, cmd, fence, [&](VkCommandBuffer c) {
                     vkCmdFillBuffer(c, ws_buf.buf, 0, VK_WHOLE_SIZE, 0x3C3C3C3Cu);
                 }, false) > 0.0;
-                const std::vector<uint64_t> ws_sizes = {
-                    4ULL * 1024, 16ULL * 1024, 64ULL * 1024, 256ULL * 1024,
-                    1024ULL * 1024, 4ULL * 1024 * 1024, 16ULL * 1024 * 1024,
-                    64ULL * 1024 * 1024, 256ULL * 1024 * 1024
-                };
                 for (uint64_t ws : ws_sizes) {
                     if (ws > max_ws || !initialized) {
                         const auto label = format_bytes_label(ws);
-                        record_skip("cache", "read." + label, "Cache ladder " + label,
-                                    ws > max_ws ? "Working set exceeds the device buffer limit" :
-                                                  "Could not initialize the cache ladder buffer", ws > max_ws);
+                        auto e = entry("cache", "read." + label, "Cache ladder " + label, "uint4");
+                        e.shape["working_set_bytes"] = static_cast<int64_t>(ws);
+                        mark_probe_unavailable(e, initialized, ws > max_ws ? "Could not allocate this cache working set" :
+                                                                           "Could not initialize the cache ladder buffer");
+                        report.benchmarks.push_back(std::move(e));
                         continue;
                     }
                     uint32_t ws_vec4 = static_cast<uint32_t>(ws / 16ULL);
@@ -998,7 +1025,6 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                         if (it >= 0) samples.push_back(us);
                     }
                     auto ts = compute_timing_stats(samples, "us");
-                    double bw = static_cast<double>(ws * repeats) / (ts.median * 1000.0);
 
                     BenchmarkEntry e;
                     e.id = dev_prefix + ".cache.read." + format_bytes_label(ws);
@@ -1009,10 +1035,14 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     e.dtype = "uint4";
                     e.shape["working_set_bytes"] = static_cast<int64_t>(ws);
                     e.timing = ts;
-                    e.metrics.achieved_bandwidth_gbps = bw;
-                    e.metrics.bottleneck = BottleneckKind::BandwidthBound;
+                    if (has_valid_measurement(e)) {
+                        e.metrics.achieved_bandwidth_gbps = static_cast<double>(ws * repeats) / (ts.median * 1000.0);
+                        e.metrics.bottleneck = BottleneckKind::BandwidthBound;
+                    }
                     report.benchmarks.push_back(std::move(e));
                 }
+            } else {
+                record_skip("cache", "unavailable", "Cache ladder", "Could not set up the cache ladder", false);
             }
             ctx.free_buffer(ws_buf);
             ctx.free_buffer(sink_buf);
@@ -1189,7 +1219,6 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
         if (full_gemm) {
             // Decode GEMV (M=1,4 in FP16, Q8_0, Q4_0)
             if (cap.has_subgroup_arith) {
-                const double measured_peak_bw = reduce_vulkan_roofline(report, cap.info).measured_peak_bw_gbps;
                 struct GemvCfg { uint32_t N, K; const char* label; };
                 std::vector<GemvCfg> gemvs = {
                     {4096, 4096, "4096x4096"},
@@ -1273,7 +1302,6 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                                 e.timing = ts;
                                 e.metrics.achieved_bandwidth_gbps = bw;
                                 e.metrics.achieved_tflops = tf;
-                                if (measured_peak_bw > 0.0) e.metrics.theoretical_ceiling_pct = 100.0 * bw / measured_peak_bw;
                                 e.metrics.arithmetic_intensity_flops_per_byte = flops / bytes;
                                 e.metrics.decode_tok_per_s = tok_s;
                                 e.metrics.bottleneck = BottleneckKind::BandwidthBound;
@@ -1366,10 +1394,6 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     eg.dtype = "fp16";
                     eg.shape = {{"seq_len", seq}, {"kv_heads", n_kv_heads}, {"q_heads", n_q_heads}, {"head_dim", head_dim}};
                     eg.timing = ts_gqa;
-                    eg.metrics.achieved_bandwidth_gbps = static_cast<double>(gqa_bytes) / (ts_gqa.median * 1000.0);
-                    eg.metrics.arithmetic_intensity_flops_per_byte = (4.0 * n_q_heads * seq * head_dim) / static_cast<double>(gqa_bytes);
-                    eg.metrics.bottleneck = BottleneckKind::BandwidthBound;
-                    report.benchmarks.push_back(std::move(eg));
 
                     uint64_t gdn_bytes = 2ULL * gdn_heads * head_dim * head_dim * 4ULL;
                     BenchmarkEntry ed;
@@ -1381,11 +1405,9 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     ed.dtype = "fp32";
                     ed.shape = {{"seq_len", seq}, {"heads", gdn_heads}, {"head_dim", head_dim}};
                     ed.timing = ts_gdn;
-                    ed.metrics.achieved_bandwidth_gbps = static_cast<double>(gdn_bytes) / (ts_gdn.median * 1000.0);
-                    ed.metrics.arithmetic_intensity_flops_per_byte = (6.0 * gdn_heads * head_dim * head_dim) / static_cast<double>(gdn_bytes);
-                    ed.metrics.speedup_vs_baseline = ts_gqa.median / std::max(1e-6, ts_gdn.median);
-                    ed.metrics.baseline_id = dev_prefix + ".context.gqa_kv.seq" + std::to_string(seq);
-                    ed.metrics.bottleneck = BottleneckKind::BandwidthBound;
+                    record_context_metrics(eg, gqa_bytes, 4.0 * n_q_heads * seq * head_dim,
+                                           ed, gdn_bytes, 6.0 * gdn_heads * head_dim * head_dim);
+                    report.benchmarks.push_back(std::move(eg));
                     report.benchmarks.push_back(std::move(ed));
                 }
             }
@@ -1398,16 +1420,11 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
             ctx.free_buffer(gdn_o);
         }
 
-        auto roof = reduce_vulkan_roofline(report, cap.info);
         for (auto& d : report.devices) {
             if (d.backend == BackendKind::Vulkan && d.index == cap.info.index) {
                 d.cooperative_matrix = ctx.cap.info.cooperative_matrix;
-                d.peak_bandwidth_gbps = roof.measured_peak_bw_gbps;
-                d.peak_tflops_fp16 = roof.measured_peak_tflops_fp16;
-                d.peak_tflops_fp32 = roof.measured_peak_tflops_fp32;
             }
         }
-        report.rooflines.push_back(std::move(roof));
 
         ctx.free_buffer(flush_src);
         ctx.free_buffer(flush_dst);

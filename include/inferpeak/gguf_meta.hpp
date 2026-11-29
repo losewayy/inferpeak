@@ -29,6 +29,13 @@ struct GgufMeta {
     uint64_t weight_bytes = 0;
 };
 
+struct HybridDecodeTiming {
+    double gpu_us = 0.0;
+    double host_input_us = 0.0;
+    double cpu_experts_us = 0.0;
+    double gpu_output_us = 0.0;
+};
+
 struct ModelEstimate {
     uint64_t context = 0;
     KvType kv_type = KvType::F16;
@@ -46,7 +53,8 @@ struct ModelEstimate {
     bool fits_vram = false;
     std::string placement = "oom";
     double decode_tok_per_s = 0.0;
-    std::optional<std::string> recommended_cold_expert_path;
+    std::optional<HybridDecodeTiming> hybrid_decode_timing;
+    bool cuda_online_prefill = false;
     std::optional<double> hybrid_decode_tok_per_s;
     std::optional<double> prefill_pp128_tok_per_s;
     std::optional<double> prefill_pp512_tok_per_s;

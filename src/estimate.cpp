@@ -1,5 +1,6 @@
 #include "inferpeak/common.hpp"
 #include "inferpeak/gguf_meta.hpp"
+#include "calibration.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -56,10 +57,19 @@ bool quantized_weight(std::string_view type) {
            type == "MXFP4" || type == "NVFP4" || type == "I8";
 }
 
+enum class ComputePath { Fp32, Fp16, Bf16, Quantized };
+
+ComputePath linear_compute_path(std::string_view type) {
+    if (type == "F16") return ComputePath::Fp16;
+    if (type == "BF16") return ComputePath::Bf16;
+    if (quantized_weight(type)) return ComputePath::Quantized;
+    return ComputePath::Fp32;
+}
+
 } // namespace
 
 ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const DeviceProfile& profile, KvType kv_type) {
-    if (!context || !model.weight_bytes || !(profile.measured_hbm_bw_gbps > 0.0)) {
+    if (!context || !model.weight_bytes || !positive_finite(profile.measured_hbm_bw_gbps)) {
         throw std::runtime_error("Estimate requires a positive context, model size and measured memory bandwidth");
     }
     const auto blocks = parameter(model, "block_count");
@@ -94,7 +104,13 @@ ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const Devi
     uint64_t kv_per_token = 0;
     uint64_t kv_owners = 0;
     uint64_t ssm_bytes = 0;
-    double attention_flops_per_pair = 0.0;
+    struct AttentionWork {
+        double flops_per_pair;
+        uint64_t window;
+        bool cuda_online;
+    };
+    std::vector<AttentionWork> attention;
+    const bool mla = model.architecture == "deepseek2" || parameter(model, "attention.kv_lora_rank") > 0;
     for (uint64_t layer = 0; layer < layers; ++layer) {
         const bool recurrent = recurrent_mask != model.parameters.end()
             ? parameter(model, "attention.recurrent_layers", 0, layer) != 0
@@ -112,7 +128,9 @@ ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const Devi
             if (!heads || (owns_kv && !kv_heads)) continue;
             auto key = parameter(model, "attention.key_length", embedding / heads, layer);
             auto value = parameter(model, "attention.value_length", key, layer);
-            if (model.architecture == "gemma4" && parameter(model, "attention.sliding_window_pattern", 0, layer)) {
+            const bool swa = model.architecture == "gemma4" &&
+                             parameter(model, "attention.sliding_window_pattern", 0, layer);
+            if (swa) {
                 const auto swa_dim = parameter(model, "attention.head_dim_swa", parameter(model, "head_dim_swa", key), layer);
                 key = parameter(model, "attention.key_length_swa", swa_dim, layer);
                 value = parameter(model, "attention.value_length_swa", key, layer);
@@ -123,7 +141,13 @@ ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const Devi
                 kv_per_token = checked_add(kv_per_token, checked_mul(kv_heads, kv_head_bytes));
                 ++kv_owners;
             }
-            attention_flops_per_pair += 2.0 * heads * head_width;
+            const auto window = swa ? parameter(model, "attention.sliding_window") : 0;
+            const bool online = profile.backend == BackendKind::Cuda && !mla && key == value &&
+                (key == 64 || key == 128 || key == 256 || (key == 512 && kv_type == KvType::F16));
+            const auto work_width = mla ? checked_add(parameter(model, "attention.key_length_mla", key, layer),
+                                                      parameter(model, "attention.value_length_mla", value, layer))
+                                        : head_width;
+            attention.push_back({2.0 * heads * work_width, window, online});
         }
     }
 
@@ -136,9 +160,18 @@ ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const Devi
     uint64_t routed_bytes = 0;
     uint64_t trunk_bytes = model.weight_bytes;
     uint64_t vocab = parameter(model, "vocab_size");
-    double float_flops = 0.0, quantized_flops = 0.0;
+    double fp32_flops = 0.0, fp16_flops = 0.0, bf16_flops = 0.0, quantized_flops = 0.0;
     double tied_output_flops = 0.0;
-    bool tied_output_quantized = false;
+    auto tied_output_path = ComputePath::Fp32;
+    std::set<std::string_view> routed_layers;
+    const auto add_work = [&](ComputePath path, double flops) {
+        switch (path) {
+            case ComputePath::Fp32: fp32_flops += flops; break;
+            case ComputePath::Fp16: fp16_flops += flops; break;
+            case ComputePath::Bf16: bf16_flops += flops; break;
+            case ComputePath::Quantized: quantized_flops += flops; break;
+        }
+    };
     bool has_output = false;
     for (const auto& tensor : model.tensors) {
         if (nextn && tensor.name.starts_with("blk.")) {
@@ -155,21 +188,24 @@ ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const Devi
             }
         }
         const bool routed = expert_count && routed_expert_weight(tensor.name);
-        if (routed) routed_bytes = checked_add(routed_bytes, tensor.bytes);
+        if (routed) {
+            routed_bytes = checked_add(routed_bytes, tensor.bytes);
+            routed_layers.insert(std::string_view(tensor.name).substr(0, tensor.name.find('.', 4)));
+        }
         if (tensor.dimensions.size() < 2 || !std::string_view(tensor.name).ends_with(".weight")) continue;
         double flops = 2.0;
         for (const auto dim : tensor.dimensions) flops *= static_cast<double>(dim);
-        const bool quantized = quantized_weight(tensor.type);
+        const auto path = linear_compute_path(tensor.type);
         if (tensor.name == "token_embd.weight") {
             if (!vocab) vocab = tensor.dimensions[1];
             tied_output_flops = flops;
-            tied_output_quantized = quantized;
+            tied_output_path = path;
         } else {
-            (quantized ? quantized_flops : float_flops) += flops * (routed ? active_ratio : 1.0);
+            add_work(path, flops * (routed ? active_ratio : 1.0));
             has_output |= tensor.name == "output.weight";
         }
     }
-    if (!has_output) (tied_output_quantized ? quantized_flops : float_flops) += tied_output_flops;
+    if (!has_output) add_work(tied_output_path, tied_output_flops);
     if (routed_bytes > trunk_bytes) throw std::runtime_error("Invalid GGUF routed weight size");
     const auto shared_bytes = trunk_bytes - routed_bytes;
     uint64_t active_routed_bytes = routed_bytes;
@@ -182,8 +218,10 @@ ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const Devi
     ModelEstimate result;
     result.context = context;
     result.kv_type = kv_type;
+    result.cuda_online_prefill = std::any_of(attention.begin(), attention.end(),
+                                            [](const auto& layer) { return layer.cuda_online; });
     result.active_weight_bytes = checked_add(shared_bytes, active_routed_bytes);
-    result.active_linear_flops_per_token = float_flops + quantized_flops;
+    result.active_linear_flops_per_token = fp32_flops + fp16_flops + bf16_flops + quantized_flops;
     result.kv_cache_bytes = checked_mul(context, kv_per_token);
     result.trunk_layers = layers;
     result.kv_owner_layers = kv_owners;
@@ -213,40 +251,67 @@ ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const Devi
     } else if (profile.backend != BackendKind::Cpu && result.mandatory_resident_bytes <= vram_bytes &&
                result.total_bytes - vram_bytes <= profile.host_ram_mb * mib) {
         result.placement = "hybrid_offload";
-        // Place caches, shared weights, then as many routed weights as fit. With no routing
-        // histogram, assume the resident and offloaded experts have the same activation rate.
-        const double hot_experts = vram_bytes - result.mandatory_resident_bytes;
-        const double cold_weights = active_routed_bytes * (1.0 - hot_experts / routed_bytes);
+        // A uniform placement and routing scenario for CUDA's current-token CPU path.
+        const double resident_share = std::clamp((vram_bytes - result.mandatory_resident_bytes) / routed_bytes, 0.0, 1.0);
+        const double cold_fraction = 1.0 - resident_share;
+        const double cold_weights = active_routed_bytes * cold_fraction;
         const double hot_bytes = result.active_weight_bytes + static_cast<double>(cache_bytes) - cold_weights;
-        const double pcie_bw = profile.pcie_h2d_gbps;
-        const double cold_bw = std::max(profile.cpu_q4_gemv_gbps, pcie_bw);
-        if (cold_weights > 0.0 && cold_bw > 0.0) {
-            result.recommended_cold_expert_path = profile.cpu_q4_gemv_gbps >= pcie_bw ? "cpu_in_place" : "pcie_stream";
-        }
-        if (cold_weights == 0.0 || cold_bw > 0.0) {
-            double seconds = hot_bytes / bytes_per_second;
-            if (cold_weights > 0.0) seconds += cold_weights / (cold_bw * 1e9);
-            result.hybrid_decode_tok_per_s = 1.0 / seconds;
-            result.decode_tok_per_s = *result.hybrid_decode_tok_per_s;
+        const double h2d_us = positive_finite(profile.pcie_h2d_latency_us)
+            ? profile.pcie_h2d_latency_us : profile.pcie_latency_us;
+        const double d2h_us = positive_finite(profile.pcie_d2h_latency_us)
+            ? profile.pcie_d2h_latency_us : profile.pcie_latency_us;
+        if (profile.backend == BackendKind::Cuda && embedding && positive_finite(profile.pcie_h2d_gbps) &&
+            positive_finite(profile.pcie_d2h_gbps) && positive_finite(profile.cpu_q4_gemv_gbps) &&
+            positive_finite(h2d_us) && positive_finite(d2h_us)) {
+            const double partial_layers = static_cast<double>(routed_layers.size());
+            const double cold_layers = partial_layers * -std::expm1(expert_used * std::log1p(-cold_fraction));
+            const double activations = 4.0 * embedding;
+            const double routes = 8.0 * expert_used; // FP32 weights and int32 indices.
+            HybridDecodeTiming timing;
+            timing.gpu_us = hot_bytes / (profile.measured_hbm_bw_gbps * 1000);
+            timing.host_input_us = partial_layers * (3 * d2h_us + (activations + routes) / (profile.pcie_d2h_gbps * 1000));
+            timing.cpu_experts_us = cold_weights / (profile.cpu_q4_gemv_gbps * 1000);
+            timing.gpu_output_us = cold_layers * (h2d_us + activations / (profile.pcie_h2d_gbps * 1000));
+            const double total_us = timing.gpu_us + timing.host_input_us + timing.cpu_experts_us + timing.gpu_output_us;
+            const double rate = 1e6 / total_us;
+            if (positive_finite(rate)) {
+                result.hybrid_decode_timing = timing;
+                result.hybrid_decode_tok_per_s = rate;
+                result.decode_tok_per_s = rate;
+            }
         }
     }
 
-    const double float_tflops = profile.backend != BackendKind::Cpu && profile.measured_fp16_tc_tflops > 0.0
-        ? profile.measured_fp16_tc_tflops : profile.measured_fp32_tflops;
-    const double quantized_tflops = profile.backend != BackendKind::Cpu && profile.measured_int8_tc_tflops > 0.0
-        ? profile.measured_int8_tc_tflops : float_tflops;
+    const double fp32_tflops = profile.measured_fp32_tflops;
+    const bool cpu = profile.backend == BackendKind::Cpu;
+    const double fp16_tflops = cpu ? fp32_tflops : profile.measured_fp16_tc_tflops;
+    const double bf16_tflops = cpu ? fp32_tflops : profile.measured_bf16_tc_tflops;
+    const double quantized_tflops = !cpu && positive_finite(profile.measured_int8_tc_tflops)
+        ? profile.measured_int8_tc_tflops : fp16_tflops;
     auto prefill = [&](uint64_t tokens) -> std::optional<double> {
-        const double float_work = float_flops + attention_flops_per_pair * (static_cast<double>(tokens) + 1.0) / 2.0;
-        if ((float_work > 0.0 && float_tflops <= 0.0) || (quantized_flops > 0.0 && quantized_tflops <= 0.0)) {
-            return std::nullopt;
+        double fp32_attention = 0.0, fp16_attention = 0.0;
+        for (const auto& layer : attention) {
+            const auto width = layer.window ? std::min(layer.window, tokens) : tokens;
+            const double visible_pairs_per_token = static_cast<double>(width) *
+                (1.0 - static_cast<double>(width - 1) / (2.0 * tokens));
+            const double work = layer.flops_per_pair * visible_pairs_per_token;
+            if (tokens >= 512 && layer.cuda_online) fp16_attention += work;
+            else fp32_attention += work;
         }
-        const double float_time = float_work > 0.0 ? float_work / (float_tflops * 1e12) : 0.0;
-        const double quantized_time = quantized_flops > 0.0 ? quantized_flops / (quantized_tflops * 1e12) : 0.0;
-        if (float_time + quantized_time == 0.0) return std::nullopt;
+        double compute_time = 0.0;
+        for (const auto& [work, rate] : {std::pair{fp32_flops + fp32_attention, fp32_tflops},
+                                        std::pair{fp16_flops + fp16_attention, fp16_tflops},
+                                        std::pair{bf16_flops, bf16_tflops},
+                                        std::pair{quantized_flops, quantized_tflops}}) {
+            if (work <= 0.0) continue;
+            if (!positive_finite(rate)) return std::nullopt;
+            compute_time += work / (rate * 1e12);
+        }
+        if (!positive_finite(compute_time)) return std::nullopt;
         // Ideal weight reuse across the prompt, plus KV writes and recurrent state traffic.
         const double expert_coverage = active_ratio < 1.0 ? -std::expm1(tokens * std::log1p(-active_ratio)) : 1.0;
         const double bytes = (shared_bytes + routed_bytes * expert_coverage + 2.0 * ssm_bytes) / tokens + kv_per_token;
-        return std::min(1.0 / (float_time + quantized_time), bytes_per_second / bytes);
+        return std::min(1.0 / compute_time, bytes_per_second / bytes);
     };
     result.prefill_pp128_tok_per_s = prefill(128);
     result.prefill_pp512_tok_per_s = prefill(512);

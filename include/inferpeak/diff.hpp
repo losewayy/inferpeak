@@ -24,7 +24,7 @@ struct DiffRow {
     std::string base_bottleneck;
     std::string target_bottleneck;
     std::string bottleneck_shift;
-    std::string status; // improved | regressed | neutral | added | removed
+    std::string status; // improved | regressed | neutral | added | removed | ambiguous | unavailable
 };
 
 struct DiffReport {
@@ -36,7 +36,9 @@ struct DiffReport {
     int neutral_count = 0;
     int added_count = 0;
     int removed_count = 0;
-    double geomean_speedup = 1.0;
+    int ambiguous_count = 0;
+    int unavailable_count = 0;
+    std::optional<double> geomean_speedup;
 };
 
 // Parse a bench_report.v1.json file back into a RunReport.

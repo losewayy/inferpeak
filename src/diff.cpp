@@ -1,18 +1,20 @@
 #include "inferpeak/diff.hpp"
+#include "calibration.hpp"
+#include "report_format.hpp"
 #include "inferpeak/report.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <type_traits>
-#include <unordered_map>
 #include <variant>
 
 namespace inferpeak {
@@ -22,13 +24,18 @@ struct JsonValue;
 using JsonArray = std::vector<JsonValue>;
 using JsonObject = std::map<std::string, JsonValue>;
 
+struct JsonNumber {
+    std::string token;
+    double value;
+};
+
 struct JsonValue {
-    using Storage = std::variant<std::nullptr_t, bool, double, std::string, JsonArray, JsonObject>;
+    using Storage = std::variant<std::nullptr_t, bool, JsonNumber, std::string, JsonArray, JsonObject>;
     Storage data{nullptr};
 
     bool is_null() const { return std::holds_alternative<std::nullptr_t>(data); }
     bool is_bool() const { return std::holds_alternative<bool>(data); }
-    bool is_num() const { return std::holds_alternative<double>(data); }
+    bool is_num() const { return std::holds_alternative<JsonNumber>(data); }
     bool is_str() const { return std::holds_alternative<std::string>(data); }
     bool is_arr() const { return std::holds_alternative<JsonArray>(data); }
     bool is_obj() const { return std::holds_alternative<JsonObject>(data); }
@@ -44,7 +51,18 @@ struct JsonValue {
         return is_str() ? std::get<std::string>(data) : def;
     }
     double num(double def = 0.0) const {
-        return is_num() ? std::get<double>(data) : def;
+        return is_num() ? std::get<JsonNumber>(data).value : def;
+    }
+    template <typename T>
+    bool integer(T& dest, T minimum = 0) const {
+        if (!is_num()) return false;
+        const auto& token = std::get<JsonNumber>(data).token;
+        const auto* end = token.data() + token.size();
+        T value{};
+        const auto parsed = std::from_chars(token.data(), end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || value < minimum) return false;
+        dest = value;
+        return true;
     }
     bool boolean(bool def = false) const {
         return is_bool() ? std::get<bool>(data) : def;
@@ -184,6 +202,10 @@ private:
                         return false;
                 }
             } else {
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    err = "unescaped control character in JSON string";
+                    return false;
+                }
                 out.push_back(c);
             }
         }
@@ -198,7 +220,8 @@ private:
             err = "invalid number at offset " + std::to_string(start);
             return false;
         }
-        while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        if (s_[pos_] == '0') ++pos_;
+        else while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
         if (pos_ < s_.size() && s_[pos_] == '.') {
             ++pos_;
             if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
@@ -217,13 +240,14 @@ private:
             while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
         }
         std::string num_str = s_.substr(start, pos_ - start);
-        char* endp = nullptr;
-        double val = std::strtod(num_str.c_str(), &endp);
-        if (endp == num_str.c_str()) {
-            err = "failed parsing number: " + num_str;
+        double val = 0.0;
+        const auto* end = num_str.data() + num_str.size();
+        const auto parsed = std::from_chars(num_str.data(), end, val);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(val)) {
+            err = "invalid or out-of-range JSON number at offset " + std::to_string(start);
             return false;
         }
-        out.data = val;
+        out.data = JsonNumber{std::move(num_str), val};
         return true;
     }
 
@@ -279,7 +303,11 @@ private:
             ++pos_;
             JsonValue val;
             if (!parse_value(val, err)) return false;
-            obj[std::move(key)] = std::move(val);
+            if (obj.contains(key)) {
+                err = "duplicate JSON key " + key;
+                return false;
+            }
+            obj.emplace(std::move(key), std::move(val));
             skip_ws();
             if (pos_ >= s_.size()) {
                 err = "unterminated object";
@@ -299,10 +327,13 @@ private:
     }
 };
 
-BackendKind parse_backend(const std::string& s) {
+std::optional<BackendKind> parse_backend(const std::string& s) {
     if (s == "cuda") return BackendKind::Cuda;
     if (s == "vulkan") return BackendKind::Vulkan;
-    return BackendKind::Cpu;
+    if (s == "cpu") return BackendKind::Cpu;
+    if (s == "pytorch") return BackendKind::Pytorch;
+    if (s == "triton") return BackendKind::Triton;
+    return std::nullopt;
 }
 
 std::optional<BottleneckKind> parse_bottleneck(const std::string& s) {
@@ -347,90 +378,198 @@ bool load_bench_report_v1_json(const std::string& json_text, RunReport& out, std
         return false;
     }
 
-    out = RunReport{};
-    if (auto* g = root.get("generated_at")) out.generated_at = g->str();
-    if (auto* t = root.get("tool")) {
-        if (auto* cmd = t->get("command")) out.command_line = cmd->str();
+    const auto invalid = [&](const std::string& key) {
+        err = "invalid benchmark report field " + key;
+        return false;
+    };
+    const auto read = [&](const JsonValue& object, const char* key, auto& dest) {
+        const auto* value = object.get(key);
+        if (!value) return true;
+        using T = std::decay_t<decltype(dest)>;
+        if constexpr (std::is_same_v<T, std::string>) {
+            if (value->is_str()) { dest = value->str(); return true; }
+        } else if constexpr (std::is_same_v<T, bool>) {
+            if (value->is_bool()) { dest = value->boolean(); return true; }
+        } else if constexpr (std::is_same_v<T, BackendKind>) {
+            if (const auto backend = parse_backend(value->str())) { dest = *backend; return true; }
+        } else if constexpr (std::is_same_v<T, double> || std::is_same_v<T, std::optional<double>>) {
+            if (value->is_num()) { dest = value->num(); return true; }
+            if constexpr (std::is_same_v<T, std::optional<double>>) {
+                if (value->is_null()) return true;
+            }
+        } else if (value->integer(dest)) {
+            return true;
+        }
+        return invalid(key);
+    };
+    const auto read_uuid = [&](const JsonValue& object, std::string& uuid) {
+        const auto* value = object.get("device_uuid");
+        std::string alias;
+        const auto* other = object.get("uuid");
+        if (value && !value->is_null() && !read(object, "device_uuid", uuid)) return false;
+        if (other && !other->is_null() && !read(object, "uuid", alias)) return false;
+        if (!uuid.empty() && !alias.empty() && uuid != alias) return invalid("device_uuid/uuid");
+        if (uuid.empty()) uuid = std::move(alias);
+        return true;
+    };
+    RunReport report;
+    if (!read(root, "generated_at", report.generated_at)) return false;
+    if (const auto* tool = root.get("tool")) {
+        if (!tool->is_obj() || !read(*tool, "command", report.command_line)) return invalid("tool.command");
     }
 
-    if (auto* hw = root.get("hardware")) {
-        if (auto* host = hw->get("host")) {
-            if (auto* os = host->get("os")) out.host.os = os->str();
-            if (auto* ar = host->get("arch")) out.host.arch = ar->str();
-            if (auto* cm = host->get("cpu_model")) out.host.cpu_model = cm->str();
-            if (auto* cc = host->get("cpu_cores")) out.host.cpu_cores = static_cast<int>(cc->num(1));
-            if (auto* rm = host->get("ram_mb")) out.host.ram_mb = rm->num(0.0);
+    if (const auto* hw = root.get("hardware")) {
+        if (!hw->is_obj()) return invalid("hardware");
+        if (const auto* host = hw->get("host")) {
+            if (!host->is_obj()) return invalid("hardware.host");
+            if (!read(*host, "os", report.host.os) || !read(*host, "arch", report.host.arch) ||
+                !read(*host, "cpu_model", report.host.cpu_model) || !read(*host, "cpu_cores", report.host.cpu_cores) ||
+                !read(*host, "ram_mb", report.host.ram_mb)) return false;
         }
-        if (auto* devs = hw->get("devices"); devs && devs->is_arr()) {
-            for (const auto& dv : std::get<JsonArray>(devs->data)) {
+        if (const auto* devices = hw->get("devices")) {
+            if (!devices->is_arr()) return invalid("hardware.devices");
+            for (const auto& dv : std::get<JsonArray>(devices->data)) {
                 DeviceInfo d;
-                if (auto* v = dv.get("index")) d.index = static_cast<int>(v->num(0));
-                if (auto* v = dv.get("device_uuid")) d.device_uuid = v->str();
-                if (auto* v = dv.get("name")) d.name = v->str();
-                if (auto* v = dv.get("backend")) d.backend = parse_backend(v->str());
-                if (auto* v = dv.get("vendor")) d.vendor = v->str();
-                if (auto* v = dv.get("driver_version")) d.driver_version = v->str();
-                if (auto* v = dv.get("runtime_version")) d.runtime_version = v->str();
-                if (auto* v = dv.get("compute_capability")) d.compute_capability = v->str();
-                if (auto* v = dv.get("l2_cache_bytes")) d.l2_cache_bytes = static_cast<uint64_t>(v->num(0));
-                if (auto* v = dv.get("vram_total_mb")) d.vram_total_mb = v->num(0);
-                if (auto* v = dv.get("sm_count")) d.sm_count = static_cast<int>(v->num(0));
-                if (auto* v = dv.get("subgroup_size")) d.subgroup_size = static_cast<int>(v->num(0));
-                if (auto* v = dv.get("cooperative_matrix")) d.cooperative_matrix = v->boolean(false);
-                if (auto* v = dv.get("vk_supports_int_dot")) d.vk_supports_int_dot = v->boolean(false);
-                if (auto* v = dv.get("peak_tflops_fp16")) d.peak_tflops_fp16 = v->num(0);
-                if (auto* v = dv.get("peak_bandwidth_gbps")) d.peak_bandwidth_gbps = v->num(0);
-                out.devices.push_back(std::move(d));
+                if (!dv.is_obj()) return invalid("hardware.devices[]");
+                if (!read(dv, "index", d.index) || !read_uuid(dv, d.device_uuid) ||
+                    !read(dv, "name", d.name) || !read(dv, "backend", d.backend) ||
+                    !read(dv, "vendor", d.vendor) || !read(dv, "pci_bus_id", d.pci_bus_id) ||
+                    !read(dv, "driver_version", d.driver_version) || !read(dv, "runtime_version", d.runtime_version) ||
+                    !read(dv, "compute_capability", d.compute_capability) ||
+                    !read(dv, "l2_cache_bytes", d.l2_cache_bytes) || !read(dv, "l2_size_heuristic", d.l2_size_heuristic) ||
+                    !read(dv, "vram_total_mb", d.vram_total_mb) || !read(dv, "sm_count", d.sm_count) ||
+                    !read(dv, "subgroup_size", d.subgroup_size) ||
+                    !read(dv, "cooperative_matrix", d.cooperative_matrix) ||
+                    !read(dv, "vk_supports_int_dot", d.vk_supports_int_dot) ||
+                    !read(dv, "rebar_host_visible_vram", d.rebar_host_visible_vram) ||
+                    !read(dv, "peak_tflops_fp16", d.peak_tflops_fp16) ||
+                    !read(dv, "peak_tflops_fp32", d.peak_tflops_fp32) ||
+                    !read(dv, "peak_bandwidth_gbps", d.peak_bandwidth_gbps)) return false;
+                report.devices.push_back(std::move(d));
             }
         }
     }
 
-    if (auto* bms = root.get("benchmarks"); bms && bms->is_arr()) {
-        for (const auto& bv : std::get<JsonArray>(bms->data)) {
+    if (const auto* rows = root.get("benchmarks")) {
+        if (!rows->is_arr()) return invalid("benchmarks");
+        for (const auto& bv : std::get<JsonArray>(rows->data)) {
             BenchmarkEntry e;
-            if (auto* v = bv.get("id")) e.id = v->str();
-            if (auto* v = bv.get("suite")) e.suite = v->str();
-            if (auto* v = bv.get("name")) e.name = v->str();
-            if (auto* v = bv.get("backend")) e.backend = parse_backend(v->str());
-            if (auto* v = bv.get("device_index")) e.device_index = static_cast<int>(v->num(0));
-            if (auto* v = bv.get("dtype")) e.dtype = v->str();
-            if (auto* v = bv.get("status")) e.status = v->str("pass");
-            if (auto* v = bv.get("notes")) e.notes = v->str();
-            if (auto* v = bv.get("expected_skip")) e.expected_skip = v->boolean();
-            if (auto* v = bv.get("skip_reason")) e.skip_reason = v->str();
-            if (auto* sh = bv.get("shape"); sh && sh->is_obj()) {
-                for (const auto& [sk, sv2] : std::get<JsonObject>(sh->data)) {
-                    if (sv2.is_num()) e.shape[sk] = static_cast<int64_t>(sv2.num());
+            if (!bv.is_obj()) return invalid("benchmarks[]");
+            if (!read(bv, "id", e.id) || !read(bv, "suite", e.suite) || !read(bv, "name", e.name) ||
+                !read(bv, "backend", e.backend) || !read(bv, "device_index", e.device_index) ||
+                !read_uuid(bv, e.device_uuid) || !read(bv, "dtype", e.dtype) || !read(bv, "status", e.status) ||
+                !read(bv, "notes", e.notes) || !read(bv, "expected_skip", e.expected_skip) ||
+                !read(bv, "skip_reason", e.skip_reason)) return false;
+            if (e.status != "pass" && e.status != "fail" && e.status != "skip") return invalid("status");
+            if (e.suite == "mmq" && !bv.get("device_index")) return invalid("benchmarks[].device_index");
+            const auto add_tag = [&](const std::string& key, const std::string& value) {
+                const auto [it, inserted] = e.metrics.extra_strings.emplace(key, value);
+                return inserted || it->second == value || invalid("MMQ " + key);
+            };
+            if (const auto* shape = bv.get("shape"); shape && !shape->is_null()) {
+                if (shape->is_obj()) {
+                    for (const auto& [key, field] : std::get<JsonObject>(shape->data)) {
+                        int64_t value = 0;
+                        if (field.integer(value, std::numeric_limits<int64_t>::min())) {
+                            e.shape[key] = value;
+                        } else if (e.suite == "mmq" && is_mmq_key(key) && field.is_str()) {
+                            if (!add_tag(key, field.str())) return false;
+                        } else if (e.suite == "mmq" && key == "l2_resident" && field.is_bool()) {
+                            e.shape[key] = field.boolean();
+                        } else {
+                            return invalid("shape." + key);
+                        }
+                    }
+                } else if (shape->is_arr()) {
+                    auto& dimensions = e.shape_dimensions.emplace();
+                    for (const auto& dimension : std::get<JsonArray>(shape->data)) {
+                        int64_t value = 0;
+                        if (!dimension.integer(value)) return invalid("shape[]");
+                        dimensions.push_back(value);
+                    }
+                } else return invalid("shape");
+            }
+            if (const auto* tm = bv.get("timing"); tm && !tm->is_null()) {
+                if (!tm->is_obj()) return invalid("timing");
+                auto& ts = e.timing.emplace();
+                ts.samples_count = 1;
+                if (!read(*tm, "unit", ts.unit) || !read(*tm, "samples_count", ts.samples_count) ||
+                    !read(*tm, "median", ts.median) || !read(*tm, "iqr", ts.iqr) || !read(*tm, "p95", ts.p95) ||
+                    !read(*tm, "p99", ts.p99) || !read(*tm, "mean", ts.mean) || !read(*tm, "min", ts.min) ||
+                    !read(*tm, "max", ts.max) || !read(*tm, "std", ts.std)) return false;
+            }
+            if (const auto* mt = bv.get("metrics")) {
+                if (!mt->is_obj()) return invalid("metrics");
+                auto& m = e.metrics;
+                if (!read(*mt, "achieved_tflops", m.achieved_tflops) || !read(*mt, "achieved_bandwidth_gbps", m.achieved_bandwidth_gbps) ||
+                    !read(*mt, "theoretical_ceiling_pct", m.theoretical_ceiling_pct) ||
+                    !read(*mt, "arithmetic_intensity_flops_per_byte", m.arithmetic_intensity_flops_per_byte) ||
+                    !read(*mt, "decode_tok_per_s", m.decode_tok_per_s) || !read(*mt, "speedup_vs_baseline", m.speedup_vs_baseline)) return false;
+                std::string text;
+                if (!read(*mt, "bottleneck", text)) return false;
+                m.bottleneck = parse_bottleneck(text);
+                if (mt->get("bottleneck") && !m.bottleneck) return invalid("metrics.bottleneck");
+                if (!read(*mt, "baseline_id", text)) return false;
+                if (mt->get("baseline_id")) m.baseline_id = text;
+                for (const auto& [key, value] : std::get<JsonObject>(mt->data)) {
+                    if (key == "achieved_tflops" || key == "achieved_bandwidth_gbps" || key == "theoretical_ceiling_pct" ||
+                        key == "arithmetic_intensity_flops_per_byte" || key == "decode_tok_per_s" ||
+                        key == "speedup_vs_baseline" || key == "bottleneck" || key == "baseline_id") continue;
+                    if (key == "compute_path" || key == "implementation" || key == "probe" ||
+                        (e.suite == "mmq" && is_mmq_key(key))) {
+                        if (!value.is_str() || value.str().empty()) return invalid("metrics." + key);
+                        if (!add_tag(key, value.str())) return false;
+                    } else if (value.is_str()) {
+                        m.extra_strings.emplace(key, value.str());
+                    } else if (value.is_num()) {
+                        m.extra_numbers.emplace(key, value.num());
+                    }
                 }
             }
-            if (auto* tm = bv.get("timing"); tm && tm->is_obj()) {
-                TimingStats ts;
-                if (auto* v = tm->get("unit")) ts.unit = v->str("us");
-                if (auto* v = tm->get("samples_count")) ts.samples_count = static_cast<int>(v->num(1));
-                if (auto* v = tm->get("median")) ts.median = v->num();
-                if (auto* v = tm->get("iqr")) ts.iqr = v->num();
-                if (auto* v = tm->get("p95")) ts.p95 = v->num();
-                if (auto* v = tm->get("p99")) ts.p99 = v->num();
-                if (auto* v = tm->get("mean")) ts.mean = v->num();
-                if (auto* v = tm->get("min")) ts.min = v->num();
-                if (auto* v = tm->get("max")) ts.max = v->num();
-                if (auto* v = tm->get("std")) ts.std = v->num();
-                e.timing = ts;
-            }
-            if (auto* mt = bv.get("metrics"); mt && mt->is_obj()) {
-                if (auto* v = mt->get("compute_path"); v && v->is_str()) e.metrics.extra_strings["compute_path"] = v->str();
-                if (auto* v = mt->get("probe"); v && v->is_str()) e.metrics.extra_strings["probe"] = v->str();
-                if (auto* v = mt->get("achieved_tflops"); v && v->is_num()) e.metrics.achieved_tflops = v->num();
-                if (auto* v = mt->get("achieved_bandwidth_gbps"); v && v->is_num()) e.metrics.achieved_bandwidth_gbps = v->num();
-                if (auto* v = mt->get("theoretical_ceiling_pct"); v && v->is_num()) e.metrics.theoretical_ceiling_pct = v->num();
-                if (auto* v = mt->get("arithmetic_intensity_flops_per_byte"); v && v->is_num()) e.metrics.arithmetic_intensity_flops_per_byte = v->num();
-                if (auto* v = mt->get("decode_tok_per_s"); v && v->is_num()) e.metrics.decode_tok_per_s = v->num();
-                if (auto* v = mt->get("speedup_vs_baseline"); v && v->is_num()) e.metrics.speedup_vs_baseline = v->num();
-                if (auto* v = mt->get("bottleneck"); v && v->is_str()) e.metrics.bottleneck = parse_bottleneck(v->str());
-            }
-            out.benchmarks.push_back(std::move(e));
+            report.benchmarks.push_back(std::move(e));
         }
     }
+    if (const auto* summaries = root.get("roofline_by_device")) {
+        if (!summaries->is_arr()) return invalid("roofline_by_device");
+        std::set<std::pair<BackendKind, int>> seen;
+        for (const auto& summary : std::get<JsonArray>(summaries->data)) {
+            if (!summary.is_obj()) return invalid("roofline_by_device[]");
+            // Legacy summaries do not encode which L2 size was chosen.
+            if (!summary.get("l2_size_source")) continue;
+            BackendKind backend = BackendKind::Cpu;
+            int index = 0;
+            std::string uuid, l2_source;
+            if (!summary.get("backend") || !summary.get("device_index") ||
+                !read(summary, "backend", backend) || !read(summary, "device_index", index) ||
+                !read_uuid(summary, uuid) || !read(summary, "l2_size_source", l2_source)) {
+                return invalid("roofline_by_device identity");
+            }
+            const auto same_slot = [&](const auto& d) { return d.backend == backend && d.index == index; };
+            const auto device = std::find_if(report.devices.begin(), report.devices.end(), same_slot);
+            if (device == report.devices.end() || device->device_uuid != uuid ||
+                std::count_if(device + 1, report.devices.end(), same_slot) || !seen.emplace(backend, index).second) {
+                return invalid("roofline_by_device identity");
+            }
+            if (report.device_profiles.empty()) resolve_calibration(report);
+            auto& profile = report.device_profiles.at(device - report.devices.begin());
+            if (!read(summary, "empirical_l2_bytes", profile.empirical_l2_bytes) ||
+                !read(summary, "reported_l2_bytes", profile.reported_l2_bytes) ||
+                !read(summary, "heuristic_l2_bytes", profile.heuristic_l2_bytes)) return false;
+            uint64_t size = profile.l2_size_bytes();
+            bool empirical = profile.empirical_l2_bytes > 0, heuristic = l2_source == "heuristic";
+            if (!read(summary, "l2_size_bytes", size) || !read(summary, "l2_size_empirical", empirical) ||
+                !read(summary, "l2_size_heuristic", heuristic) || l2_source != profile.l2_size_source() ||
+                size != profile.l2_size_bytes() || empirical != (profile.empirical_l2_bytes > 0) ||
+                heuristic != (l2_source == "heuristic")) return invalid("roofline_by_device L2 provenance");
+            for (const auto& [name, member] : kRooflineCeilings) {
+                if (!summary.get(name)) continue;
+                std::optional<double> value;
+                if (!read(summary, name, value) || (value && *value < 0)) return invalid(name);
+                profile.*member = value.value_or(0.0);
+            }
+        }
+    }
+    out = std::move(report);
     return true;
 }
 
@@ -460,8 +599,8 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
         err = "expected device_profile.v1";
         return false;
     }
-    auto read = [&](const char* key, auto& dest, bool required = true) {
-        const auto* value = root.get(key);
+    auto read_field = [&](const JsonValue& object, const char* key, auto& dest, bool required = true) {
+        const auto* value = object.get(key);
         if (!value && !required) return true;
         using T = std::decay_t<decltype(dest)>;
         if (value) {
@@ -469,21 +608,18 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
                 if (value->is_str()) { dest = value->str(); return true; }
             } else if constexpr (std::is_same_v<T, bool>) {
                 if (value->is_bool()) { dest = value->boolean(); return true; }
-            } else if (value->is_num()) {
-                const double num = value->num();
-                if (std::isfinite(num) && num >= 0.0) {
-                    if constexpr (std::is_floating_point_v<T>) {
-                        dest = num;
-                        return true;
-                    } else if (num == std::floor(num) && num < std::ldexp(1.0, std::numeric_limits<T>::digits)) {
-                        dest = static_cast<T>(num);
-                        return true;
-                    }
-                }
+            } else if constexpr (std::is_floating_point_v<T>) {
+                const double num = value->num(-1.0);
+                if (std::isfinite(num) && num >= 0.0) { dest = num; return true; }
+            } else if (value->integer(dest)) {
+                return true;
             }
         }
         err = std::string("invalid or missing device profile field ") + key;
         return false;
+    };
+    auto read = [&](const char* key, auto& dest, bool required = true) {
+        return read_field(root, key, dest, required);
     };
     DeviceProfile p;
     std::string backend;
@@ -491,17 +627,21 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
         err = "invalid device profile backend";
         return false;
     }
-    p.backend = parse_backend(backend);
+    p.backend = *parse_backend(backend);
     if (!read("generated_at", p.generated_at) || !read("device_name", p.device_name) ||
         !read("device_index", p.device_index, false) ||
         !read("device_uuid", p.device_uuid, false) ||
         !read("compute_capability", p.compute_capability) || !read("sm_count", p.sm_count) ||
         !read("vram_total_mb", p.vram_total_mb) || !read("measured_hbm_bw_gbps", p.measured_hbm_bw_gbps) ||
+        !read("measured_vram_copy_bw_gbps", p.measured_vram_copy_bw_gbps, false) ||
         !read("measured_l2_bw_gbps", p.measured_l2_bw_gbps) || !read("empirical_l1_kb", p.empirical_l1_kb, false) ||
         !read("empirical_l2_bytes", p.empirical_l2_bytes) || !read("reported_l2_bytes", p.reported_l2_bytes) ||
+        !read("heuristic_l2_bytes", p.heuristic_l2_bytes, false) ||
+        !read("measured_dp4a_tops", p.measured_dp4a_tops, false) ||
         !read("measured_fp16_tc_tflops", p.measured_fp16_tc_tflops) ||
         !read("measured_int8_tc_tflops", p.measured_int8_tc_tflops) ||
         !read("measured_fp32_tflops", p.measured_fp32_tflops, false) ||
+        !read("measured_bf16_tc_tflops", p.measured_bf16_tc_tflops, false) ||
         !read("measured_dp4a_gemv_gbps", p.measured_dp4a_gemv_gbps) ||
         !read("launch_floor_us", p.launch_floor_us) || !read("graph_replay_us", p.graph_replay_us) ||
         !read("recommend_cuda_graph", p.recommend_cuda_graph) || !read("mmq_crossover_m", p.mmq_crossover_m) ||
@@ -514,7 +654,55 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
         !read("calibrated", p.calibrated, false) ||
         !read("host_ram_mb", p.host_ram_mb, false) || !read("cpu_ddr_bw_gbps", p.cpu_ddr_bw_gbps, false) ||
         !read("cpu_q4_gemv_gbps", p.cpu_q4_gemv_gbps, false) || !read("pcie_h2d_gbps", p.pcie_h2d_gbps, false) ||
-        !read("pcie_d2h_gbps", p.pcie_d2h_gbps, false) || !read("pcie_latency_us", p.pcie_latency_us, false)) return false;
+        !read("pcie_d2h_gbps", p.pcie_d2h_gbps, false) || !read("pcie_latency_us", p.pcie_latency_us, false) ||
+        !read("pcie_h2d_latency_us", p.pcie_h2d_latency_us, false) ||
+        !read("pcie_d2h_latency_us", p.pcie_d2h_latency_us, false)) return false;
+    bool heuristic = false;
+    if (!read("l2_size_heuristic", heuristic, false)) return false;
+    if (heuristic && !root.get("heuristic_l2_bytes")) {
+        p.heuristic_l2_bytes = p.reported_l2_bytes;
+        p.reported_l2_bytes = 0;
+    }
+    const auto* version = root.get("mmq_implementation");
+    const auto* measurements = root.get("mmq_measurements");
+    if (version || measurements) {
+        if (!version || version->str() != kMmqImplementation || p.backend != BackendKind::Cuda || p.device_uuid.empty()) {
+            err = "MMQ measurements require a CUDA UUID and a supported mmq_implementation";
+            return false;
+        }
+        if (!measurements || !measurements->is_arr()) {
+            err = "invalid or missing device profile field mmq_measurements";
+            return false;
+        }
+        for (const auto& row : std::get<JsonArray>(measurements->data)) {
+            MmqMeasurement sample{};
+            if (!read_field(row, "dtype", sample.dtype) || !read_field(row, "m", sample.m) ||
+                !read_field(row, "n", sample.n) || !read_field(row, "k", sample.k) ||
+                !read_field(row, "shared_bytes", sample.shared_bytes) ||
+                !read_field(row, "l2_resident", sample.l2_resident) ||
+                !read_field(row, "median_us", sample.median_us)) return false;
+            for (const auto* key : {"candidate_id", "stable_candidate_id", "candidate_key"}) {
+                const auto* value = row.get(key);
+                if (!value) continue;
+                if (value->is_str() && !value->str().empty()) {
+                    if (sample.stable_candidate_id.empty() || sample.stable_candidate_id == value->str()) {
+                        sample.stable_candidate_id = value->str();
+                        continue;
+                    }
+                } else if (std::string_view(key) == "candidate_id" && value->integer(sample.candidate_id)) {
+                    continue;
+                }
+                err = std::string("invalid device profile field ") + key;
+                return false;
+            }
+            if (!normalize_mmq_measurement(sample)) {
+                err = "invalid MMQ measurement";
+                return false;
+            }
+            p.mmq_measurements.push_back(std::move(sample));
+        }
+        remove_conflicting_mmq_measurements(p.mmq_measurements);
+    }
     out = std::move(p);
     return true;
 }
@@ -524,95 +712,140 @@ DiffReport compute_report_diff(const RunReport& base, const RunReport& target, d
     diff.base_label = base.generated_at.empty() ? "baseline" : base.generated_at;
     diff.target_label = target.generated_at.empty() ? "current" : target.generated_at;
 
-    std::unordered_map<std::string, const BenchmarkEntry*> base_map;
-    for (const auto& b : base.benchmarks) {
-        if (b.status != "skip") base_map[b.id] = &b;
-    }
-
-    std::unordered_map<std::string, bool> seen_base;
-    double log_speedup_sum = 0.0;
-    int speedup_n = 0;
-
-    for (const auto& t : target.benchmarks) {
-        if (t.status == "skip") continue;
-        DiffRow r;
-        r.id = t.id;
-        r.device_tag = std::string(to_string(t.backend)) + ":" + std::to_string(t.device_index);
-        r.suite = t.suite;
-        r.name = t.name;
-        r.dtype = t.dtype;
-        if (t.timing) r.target_median_us = t.timing->median;
-        r.target_bw_gbps = t.metrics.achieved_bandwidth_gbps;
-        r.target_tflops = t.metrics.achieved_tflops;
-        r.target_bottleneck = t.metrics.bottleneck ? to_display(*t.metrics.bottleneck) : "-";
-
-        auto it = base_map.find(t.id);
-        if (it == base_map.end()) {
-            r.status = "added";
-            r.bottleneck_shift = "-";
-            ++diff.added_count;
-            diff.rows.push_back(std::move(r));
-            continue;
-        }
-
-        const BenchmarkEntry* b = it->second;
-        seen_base[b->id] = true;
-        if (b->timing) r.base_median_us = b->timing->median;
-        r.base_bw_gbps = b->metrics.achieved_bandwidth_gbps;
-        r.base_tflops = b->metrics.achieved_tflops;
-        r.base_bottleneck = b->metrics.bottleneck ? to_display(*b->metrics.bottleneck) : "-";
-
-        if (r.base_bottleneck != r.target_bottleneck && r.base_bottleneck != "-" && r.target_bottleneck != "-") {
-            r.bottleneck_shift = r.base_bottleneck + " -> " + r.target_bottleneck;
-        } else {
-            r.bottleneck_shift = "-";
-        }
-
-        if (r.base_median_us && r.target_median_us && *r.base_median_us > 0.0 && *r.target_median_us > 0.0) {
-            double pct = ((*r.target_median_us - *r.base_median_us) / *r.base_median_us) * 100.0;
-            double sp = *r.base_median_us / *r.target_median_us;
-            r.delta_pct = pct;
-            r.speedup = sp;
-            log_speedup_sum += std::log(sp);
-            ++speedup_n;
-            if (pct <= -threshold_pct) {
-                r.status = "improved";
-                ++diff.improved_count;
-            } else if (pct >= threshold_pct) {
-                r.status = "regressed";
-                ++diff.regressed_count;
-            } else {
-                r.status = "neutral";
-                ++diff.neutral_count;
+    using Candidate = std::tuple<std::string, int, int, int, bool, int>;
+    using Key = std::tuple<BackendKind, std::string, std::string, std::string, std::string,
+                           std::map<std::string, int64_t>, std::optional<std::vector<int64_t>>, Candidate>;
+    struct IndexedRow {
+        const BenchmarkEntry* row;
+        std::optional<Key> key;
+        int shared_bytes = 0;
+    };
+    struct Index {
+        std::vector<IndexedRow> rows;
+        std::map<Key, std::vector<size_t>> groups;
+    };
+    const auto index = [](const RunReport& report) {
+        Index result;
+        std::map<std::pair<BackendKind, int>, std::vector<const DeviceInfo*>> devices;
+        for (const auto& device : report.devices) devices[{device.backend, device.index}].push_back(&device);
+        for (const auto& row : report.benchmarks) {
+            if (row.status == "skip") continue;
+            auto& item = result.rows.emplace_back(IndexedRow{&row, std::nullopt, 0});
+            const auto device = devices.find({row.backend, row.device_index});
+            if (device != devices.end() && device->second.size() != 1) continue;
+            const auto* hardware = device == devices.end() ? nullptr : device->second.front();
+            const auto uuid = !row.device_uuid.empty() ? row.device_uuid : hardware ? hardware->device_uuid : "";
+            if (hardware && !hardware->device_uuid.empty() && uuid != hardware->device_uuid) continue;
+            std::string tag = "ordinal:" + std::to_string(row.device_index);
+            if (!uuid.empty()) {
+                tag = "uuid:" + uuid;
+            } else if (hardware) {
+                tag += ":" + hardware->name + ":" + hardware->pci_bus_id;
             }
-        } else {
-            r.status = "neutral";
-            ++diff.neutral_count;
-        }
-        diff.rows.push_back(std::move(r));
-    }
 
-    for (const auto& b : base.benchmarks) {
-        if (b.status == "skip" || seen_base.count(b.id)) continue;
+            if (row.suite == "mmq") {
+                const auto sample = mmq_measurement(row);
+                if (uuid.empty() || !sample) continue;
+                item.shared_bytes = sample->shared_bytes;
+                item.key = Key{row.backend, std::move(tag), row.suite, {}, {}, {}, {}, mmq_candidate_identity(*sample)};
+            } else {
+                std::string id = row.id;
+                const auto prefix = std::string(row.backend == BackendKind::Vulkan ? "vk" : to_string(row.backend)) +
+                                    std::to_string(row.device_index) + ".";
+                if (id.starts_with(prefix)) id.erase(0, prefix.size());
+                item.key = Key{row.backend, std::move(tag), row.suite, row.dtype, std::move(id),
+                               row.shape, row.shape_dimensions, {}};
+            }
+            result.groups[*item.key].push_back(result.rows.size() - 1);
+        }
+        return result;
+    };
+    const auto baseline = index(base);
+    const auto current = index(target);
+    std::vector<bool> seen(baseline.rows.size());
+    double log_speedup_sum = 0.0;
+    size_t paired = 0;
+    const auto emit = [&](const BenchmarkEntry* before, const BenchmarkEntry* after,
+                          std::string status = {}) {
+        const auto& row = after ? *after : *before;
         DiffRow r;
-        r.id = b.id;
-        r.device_tag = std::string(to_string(b.backend)) + ":" + std::to_string(b.device_index);
-        r.suite = b.suite;
-        r.name = b.name;
-        r.dtype = b.dtype;
-        if (b.timing) r.base_median_us = b.timing->median;
-        r.base_bw_gbps = b.metrics.achieved_bandwidth_gbps;
-        r.base_tflops = b.metrics.achieved_tflops;
-        r.base_bottleneck = b.metrics.bottleneck ? to_display(*b.metrics.bottleneck) : "-";
+        r.id = row.id;
+        r.device_tag = std::string(to_string(row.backend)) + ":" + std::to_string(row.device_index);
+        r.suite = row.suite;
+        r.name = row.name;
+        r.dtype = row.dtype;
+        const auto timing = [](const BenchmarkEntry* entry) -> std::optional<double> {
+            if (!entry || !has_valid_measurement(*entry)) return std::nullopt;
+            return median_us(*entry->timing);
+        };
+        r.base_median_us = timing(before);
+        r.target_median_us = timing(after);
+        r.base_bottleneck = "-";
         r.target_bottleneck = "-";
         r.bottleneck_shift = "-";
-        r.status = "removed";
-        ++diff.removed_count;
+        if (before) {
+            r.base_bw_gbps = before->metrics.achieved_bandwidth_gbps;
+            r.base_tflops = before->metrics.achieved_tflops;
+            if (before->metrics.bottleneck) r.base_bottleneck = to_display(*before->metrics.bottleneck);
+        }
+        if (after) {
+            r.target_bw_gbps = after->metrics.achieved_bandwidth_gbps;
+            r.target_tflops = after->metrics.achieved_tflops;
+            if (after->metrics.bottleneck) r.target_bottleneck = to_display(*after->metrics.bottleneck);
+        }
+        if (status.empty() && r.base_median_us && r.target_median_us) {
+            const double difference = (*r.target_median_us - *r.base_median_us) / *r.base_median_us;
+            const double pct = difference * 100.0;
+            const double speedup = *r.base_median_us / *r.target_median_us;
+            if (std::isfinite(pct) && positive_finite(speedup)) {
+                r.delta_pct = pct;
+                r.speedup = speedup;
+                log_speedup_sum += std::log(speedup);
+                ++paired;
+                status = pct <= -threshold_pct ? "improved" : pct >= threshold_pct ? "regressed" : "neutral";
+            }
+        }
+        r.status = status.empty() ? "unavailable" : std::move(status);
+        if (r.base_bottleneck != "-" && r.target_bottleneck != "-" && r.base_bottleneck != r.target_bottleneck) {
+            r.bottleneck_shift = r.base_bottleneck + " -> " + r.target_bottleneck;
+        }
+        if (r.status == "improved") ++diff.improved_count;
+        else if (r.status == "regressed") ++diff.regressed_count;
+        else if (r.status == "neutral") ++diff.neutral_count;
+        else if (r.status == "added") ++diff.added_count;
+        else if (r.status == "removed") ++diff.removed_count;
+        else if (r.status == "ambiguous") ++diff.ambiguous_count;
+        else ++diff.unavailable_count;
         diff.rows.push_back(std::move(r));
-    }
+    };
 
-    if (speedup_n > 0) {
-        diff.geomean_speedup = std::exp(log_speedup_sum / static_cast<double>(speedup_n));
+    for (const auto& item : current.rows) {
+        if (!item.key) {
+            emit(nullptr, item.row, "unavailable");
+            continue;
+        }
+        const auto previous = baseline.groups.find(*item.key);
+        if (previous != baseline.groups.end())
+            for (const auto i : previous->second) seen[i] = true;
+        if (current.groups.at(*item.key).size() > 1 ||
+            (previous != baseline.groups.end() && previous->second.size() > 1)) {
+            emit(nullptr, item.row, "ambiguous");
+        } else if (previous == baseline.groups.end()) {
+            emit(nullptr, item.row, "added");
+        } else {
+            const auto& matched = baseline.rows[previous->second.front()];
+            emit(matched.row, item.row, matched.shared_bytes == item.shared_bytes ? "" : "unavailable");
+        }
+    }
+    for (size_t i = 0; i < baseline.rows.size(); ++i) {
+        if (seen[i]) continue;
+        const auto& item = baseline.rows[i];
+        if (!item.key) emit(item.row, nullptr, "unavailable");
+        else emit(item.row, nullptr, baseline.groups.at(*item.key).size() > 1 ? "ambiguous" : "removed");
+    }
+    if (paired) {
+        const double speedup = std::exp(log_speedup_sum / static_cast<double>(paired));
+        if (positive_finite(speedup)) diff.geomean_speedup = speedup;
     }
     return diff;
 }
@@ -626,7 +859,8 @@ void print_diff_terminal(const DiffReport& diff, std::ostream& out) {
         << " | neutral=" << diff.neutral_count
         << " | added=" << diff.added_count
         << " | removed=" << diff.removed_count
-        << " | geomean speedup=" << std::fixed << std::setprecision(3) << diff.geomean_speedup << "x\n\n";
+        << " | ambiguous=" << diff.ambiguous_count << " | unavailable=" << diff.unavailable_count
+        << " | geomean speedup=" << (diff.geomean_speedup ? fmt_d(diff.geomean_speedup, 3) + "x" : "-") << "\n\n";
 
     out << pad_r("Backend", 9) << " "
         << pad_r("Suite", 9) << " "
@@ -656,23 +890,26 @@ void print_diff_terminal(const DiffReport& diff, std::ostream& out) {
 
 std::string render_diff_markdown(const DiffReport& diff) {
     std::ostringstream oss;
-    oss << "## Delta Comparison (`" << diff.base_label << "` -> `" << diff.target_label << "`)\n\n";
+    oss << "## Delta Comparison (" << markdown_cell(diff.base_label) << " -> "
+        << markdown_cell(diff.target_label) << ")\n\n";
     oss << "- Improved: **" << diff.improved_count << "**, Regressed: **" << diff.regressed_count
         << "**, Neutral: **" << diff.neutral_count << "**, Added: **" << diff.added_count
-        << "**, Removed: **" << diff.removed_count << "**, Geomean Speedup: **"
-        << std::fixed << std::setprecision(3) << diff.geomean_speedup << "x**\n\n";
+        << "**, Removed: **" << diff.removed_count
+        << "**, Ambiguous: **" << diff.ambiguous_count << "**, Unavailable: **" << diff.unavailable_count
+        << "**, Geomean Speedup: **" << (diff.geomean_speedup ? fmt_d(diff.geomean_speedup, 3) + "x" : "-")
+        << "**\n\n";
     oss << "| Device | Suite | Case | Base (us) | Curr (us) | Delta % | Speedup | Status | Bottleneck Shift |\n";
     oss << "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |\n";
     for (const auto& r : diff.rows) {
         std::string delta_s = r.delta_pct ? ((*r.delta_pct >= 0.0 ? "+" : "") + fmt_d(r.delta_pct, 1) + "%") : "-";
         std::string sp_s = r.speedup ? (fmt_d(r.speedup, 2) + "x") : "-";
-        oss << "| " << r.device_tag << " | " << r.suite << " | " << r.name
+        oss << "| " << markdown_cell(r.device_tag) << " | " << markdown_cell(r.suite) << " | " << markdown_cell(r.name)
             << " | " << fmt_d(r.base_median_us, 2)
             << " | " << fmt_d(r.target_median_us, 2)
             << " | " << delta_s
             << " | " << sp_s
-            << " | " << r.status
-            << " | " << r.bottleneck_shift << " |\n";
+            << " | " << markdown_cell(r.status)
+            << " | " << markdown_cell(r.bottleneck_shift) << " |\n";
     }
     return oss.str();
 }

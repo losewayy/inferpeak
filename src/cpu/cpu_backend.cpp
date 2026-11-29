@@ -274,14 +274,9 @@ std::vector<DeviceInfo> discover_cpu_devices(const HostInfo& host) {
     d.driver_version = host.os;
     d.runtime_version = "C++20 std::thread";
     d.compute_capability = cpu::can_use_avx2(host) ? "AVX2+FMA" : "Scalar";
-    d.l2_cache_bytes = 16ULL * 1024ULL * 1024ULL; // L3/LLC conservative probe baseline
     d.vram_total_mb = host.ram_mb;
     d.sm_count = host.cpu_cores;
     d.subgroup_size = cpu::can_use_avx2(host) ? 8 : 1;
-    // Rough theoretical: cores * 2 FMA units * 8 FP32 * 4 GHz
-    d.peak_tflops_fp32 = static_cast<double>(host.cpu_cores) * (cpu::can_use_avx2(host) ? 0.064 : 0.008);
-    d.peak_tflops_fp16 = d.peak_tflops_fp32;
-    d.peak_bandwidth_gbps = 50.0;
     return {d};
 }
 
@@ -292,15 +287,6 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
     [[maybe_unused]] const bool use_avx2 = cpu::can_use_avx2(host);
     const int warmup = opts.warmup_iters;
     const int iters = opts.measured_iters;
-
-    RooflineDiagnostic roof;
-    roof.backend = BackendKind::Cpu;
-    roof.device_index = 0;
-    roof.device_name = host.cpu_model;
-
-    double measured_peak_bw = 0.0;
-    double measured_peak_fp32 = 0.0;
-    double measured_peak_fp16 = 0.0;
 
     // Allocate reusable 64 MB cache flush buffer
     const size_t flush_bytes = 64ULL * 1024ULL * 1024ULL;
@@ -326,7 +312,6 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
         std::vector<uint8_t> src(max_sz, 0x5A);
         std::vector<uint8_t> dst(max_sz, 0x00);
 
-        std::vector<std::pair<uint64_t, double>> fit_pts;
         for (size_t si = 0; si < sizes.size(); ++si) {
             if (si > 0 && sizes[si] == sizes[si - 1]) continue;
             uint64_t sz = sizes[si];
@@ -349,11 +334,6 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
             auto ts = compute_timing_stats(samples, "us");
             // memcpy reads src + writes dst => 2 * sz DRAM traffic (with write-allocate ~2-3x, report logical payload copy BW and DRAM traffic)
             double bw_gbps = static_cast<double>(sz) / (ts.median * 1000.0);
-            if (sz >= 64ULL * 1024 * 1024) {
-                measured_peak_bw = std::max(measured_peak_bw, bw_gbps * 2.0);
-            }
-            fit_pts.push_back({sz, ts.median});
-
             BenchmarkEntry e;
             e.id = "cpu0.transfer.memcpy." + format_bytes_label(sz);
             e.suite = "transfer";
@@ -367,9 +347,6 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
             e.metrics.bottleneck = (sz < 64ULL * 1024) ? BottleneckKind::LaunchBound : BottleneckKind::BandwidthBound;
             report.benchmarks.push_back(std::move(e));
         }
-        auto [t0_us, asymp_bw] = fit_transfer_model(fit_pts);
-        roof.dma_startup_latency_us = t0_us;
-        roof.dma_asymp_bw_gbps = asymp_bw;
     }
 
     // (b) Cache & memory hierarchy ladder (4KB -> 256MB)
@@ -413,10 +390,6 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
             auto ts = compute_timing_stats(samples, "us");
             uint64_t total_bytes = ws * static_cast<uint64_t>(pass_reps);
             double bw_gbps = static_cast<double>(total_bytes) / (ts.median * 1000.0);
-            if (ws >= 128ULL * 1024 * 1024) {
-                measured_peak_bw = std::max(measured_peak_bw, bw_gbps);
-            }
-
             BenchmarkEntry e;
             e.id = "cpu0.cache.read." + format_bytes_label(ws);
             e.suite = "cache";
@@ -450,7 +423,6 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
         }
         auto ts_single = compute_timing_stats(single_samples, "us");
         auto ts_batch = compute_timing_stats(batch_samples, "us");
-        roof.launch_floor_us = ts_batch.median;
 
         BenchmarkEntry e1;
         e1.id = "cpu0.launch.barrier_single";
@@ -533,8 +505,6 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
             double bytes = 4.0 * (static_cast<double>(cfg.M) * cfg.K + static_cast<double>(cfg.K) * cfg.N + static_cast<double>(cfg.M) * cfg.N);
             double tflops = flops / (ts.median * 1e6);
             double ai = flops / bytes;
-            measured_peak_fp32 = std::max(measured_peak_fp32, tflops);
-            measured_peak_fp16 = std::max(measured_peak_fp16, tflops);
 
             BenchmarkEntry e;
             e.id = std::string("cpu0.gemm.fp32.") + cfg.tag;
@@ -687,7 +657,6 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
                     e.timing = ts;
                     e.metrics.achieved_bandwidth_gbps = bw_gbps;
                     e.metrics.achieved_tflops = tflops;
-                    if (measured_peak_bw > 0.0) e.metrics.theoretical_ceiling_pct = 100.0 * bw_gbps / measured_peak_bw;
                     e.metrics.arithmetic_intensity_flops_per_byte = ai;
                     e.metrics.decode_tok_per_s = tok_s;
                     e.metrics.bottleneck = BottleneckKind::BandwidthBound;
@@ -834,21 +803,6 @@ static void run_cpu_benchmarks_impl(const RunOptions& opts, const HostInfo& host
     }
 
     (void)sink_acc;
-    roof.measured_peak_bw_gbps = measured_peak_bw;
-    roof.measured_peak_tflops_fp32 = measured_peak_fp32;
-    roof.measured_peak_tflops_fp16 = measured_peak_fp16;
-    if (measured_peak_bw > 0.0) {
-        roof.ridge_point_fp32 = (measured_peak_fp32 * 1000.0) / measured_peak_bw;
-        roof.ridge_point_fp16 = (measured_peak_fp16 * 1000.0) / measured_peak_bw;
-    }
-    report.rooflines.push_back(std::move(roof));
-    for (auto& d : report.devices) {
-        if (d.backend == BackendKind::Cpu && d.index == 0) {
-            d.peak_bandwidth_gbps = measured_peak_bw;
-            d.peak_tflops_fp32 = measured_peak_fp32;
-            d.peak_tflops_fp16 = measured_peak_fp16;
-        }
-    }
 }
 
 void run_cpu_benchmarks(const RunOptions& opts, const HostInfo& host, RunReport& report) {

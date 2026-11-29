@@ -2,6 +2,7 @@
 #include "inferpeak/report.hpp"
 #include "inferpeak/stats.hpp"
 #include "calibration.hpp"
+#include "ggml_geometry.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -122,12 +123,12 @@ __global__ void gemm_fp16_wmma_kernel(const half* __restrict__ A, const half* __
 // Decode GEMV (M=1..8): FP16 (half2 coalesced), Q8_0 (34B/32-elem block), Q4_0 (18B/32-elem block)
 struct __align__(2) BlockQ8_0 {
     half d;
-    int8_t qs[32];
+    int8_t qs[ggml_type(8).block];
 };
 
 struct __align__(2) BlockQ4_0 {
     half d;
-    uint8_t qs[16];
+    uint8_t qs[ggml_type(2).block / 2];
 };
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
@@ -142,7 +143,8 @@ struct BlockQ8Activation {
     half sum;
     int qs[8];
 };
-static_assert(sizeof(BlockQ4_0) == 18 && sizeof(BlockQ8_0) == 34 && sizeof(BlockQ8Activation) == 36);
+static_assert(sizeof(BlockQ4_0) == ggml_type(2).bytes && sizeof(BlockQ8_0) == ggml_type(8).bytes);
+static_assert(sizeof(BlockQ8Activation) == ggml_type(9).bytes);
 
 __device__ __forceinline__ int signed_q4_bytes(uint32_t nibbles) {
     // Extend each (nibble - 8) to a signed byte without borrowing between bytes.
@@ -563,7 +565,8 @@ struct CudaBuffer {
         data = nullptr;
     }
 
-    bool allocate(size_t bytes) { return cudaMalloc(&data, bytes) == cudaSuccess; }
+    cudaError_t try_allocate(size_t bytes) { return cudaMalloc(&data, bytes); }
+    bool allocate(size_t bytes) { return try_allocate(bytes) == cudaSuccess; }
     bool fill(size_t bytes, cudaStream_t stream) {
         return allocate(bytes) && cudaMemsetAsync(data, 1, bytes, stream) == cudaSuccess;
     }
@@ -709,8 +712,16 @@ template <typename Time>
 void run_cuda_calibration(const DeviceInfo& device, int compute_major, cudaStream_t stream,
                           Time time_us, RunReport& report) {
     constexpr int width = kCalibrationWidth, blocks_k = width / 32, prefill_m = 128;
-    constexpr int weight_blocks = width * blocks_k;
-    CudaBuffer q4, q8, x, y;
+    constexpr size_t q4_row_bytes = blocks_k * sizeof(BlockQ4_0);
+    constexpr int rows_per_grid_step = 8 * 2;
+    // Keep the packed Q4 weights at least 1.5x the reported L2 size.
+    const size_t min_weight_bytes = device.l2_cache_bytes + device.l2_cache_bytes / 2;
+    const size_t step_bytes = rows_per_grid_step * q4_row_bytes;
+    const int gemv_n = static_cast<int>(std::max<size_t>(
+        24576, ((min_weight_bytes + step_bytes - 1) / step_bytes) * rows_per_grid_step));
+    const int weight_blocks = gemv_n * blocks_k;
+    const size_t flush_bytes = std::max<size_t>(64 * 1024 * 1024, 2 * device.l2_cache_bytes);
+    CudaBuffer q4, q8, x, y, cache_flush;
     auto setup = calibration_entry(device, "setup", "inputs", "Initialize CUDA calibration inputs", "bytes", 1);
     if (compute_major < 7) {
         setup.status = "skip";
@@ -720,7 +731,8 @@ void run_cuda_calibration(const DeviceInfo& device, int compute_major, cudaStrea
         return;
     }
     if (!q4.allocate(weight_blocks * sizeof(BlockQ4_0)) || !q8.allocate(weight_blocks * sizeof(BlockQ8_0)) ||
-        !x.allocate(prefill_m * blocks_k * sizeof(BlockQ8Activation)) || !y.allocate(prefill_m * width * sizeof(float))) {
+        !x.allocate(prefill_m * blocks_k * sizeof(BlockQ8Activation)) ||
+        !y.allocate(std::max(prefill_m * width, gemv_n) * sizeof(float)) || !cache_flush.allocate(flush_bytes)) {
         setup.status = "fail";
         setup.notes = "Could not allocate CUDA calibration buffers";
         report.benchmarks.push_back(std::move(setup));
@@ -731,35 +743,41 @@ void run_cuda_calibration(const DeviceInfo& device, int compute_major, cudaStrea
         static_cast<BlockQ8Activation*>(x.data), weight_blocks, prefill_m * blocks_k);
 
     struct Layout { int warps, rows; };
-    constexpr Layout layouts[] = {{2, 1}, {4, 1}, {4, 2}, {8, 1}, {8, 2}};
+    constexpr Layout layouts[] = {{4, 1}, {4, 2}, {8, 1}, {8, 2}};
     for (const bool use_q4 : {true, false}) {
         std::vector<BenchmarkEntry> race;
         for (const auto [warps, rows] : layouts) {
-            auto e = calibration_entry(device, use_q4 ? "gemv_layout" : "gemv_layout_q8",
+            auto e = calibration_entry(device, use_q4 ? kCudaGemvLayoutProbe : "gemv_layout_q8_cold",
                                        "w" + std::to_string(warps) + ".r" + std::to_string(rows),
                                        "CUDA quantized GEMV layout", use_q4 ? "q4_0_dp4a" : "q8_0_dp4a", 1);
             e.shape["warps"] = warps;
             e.shape["rows_per_warp"] = rows;
+            e.shape["N"] = gemv_n;
+            e.shape["weight_bytes"] = weight_blocks * (use_q4 ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0));
+            e.shape["l2_flush_bytes"] = flush_bytes;
             race.push_back(std::move(e));
         }
         measure_race(race, [&](size_t i) {
             const auto [warps, rows] = layouts[i];
+            if (cudaMemsetAsync(cache_flush.data, 0x5a, flush_bytes, stream) != cudaSuccess) return -1.0;
             return time_us([&]() {
-                return use_q4 ? launch_dp4a<true>(q4.data, x.data, y.data, 1, width, width, warps, rows, stream)
-                              : launch_dp4a<false>(q8.data, x.data, y.data, 1, width, width, warps, rows, stream);
+                return use_q4 ? launch_dp4a<true>(q4.data, x.data, y.data, 1, gemv_n, width, warps, rows, stream)
+                              : launch_dp4a<false>(q8.data, x.data, y.data, 1, gemv_n, width, warps, rows, stream);
             });
         });
         const double bytes = weight_blocks * (use_q4 ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0)) +
-                             blocks_k * sizeof(BlockQ8Activation) + width * sizeof(float);
+                             blocks_k * sizeof(BlockQ8Activation) + gemv_n * sizeof(float);
         for (auto& e : race) {
             if (has_valid_measurement(e)) {
                 e.metrics.achieved_bandwidth_gbps = bytes / (e.timing->median * 1000.0);
-                e.notes = "Warm buffers, effective packed input and output bandwidth";
+                e.notes = "L2 flush outside the timed region; effective packed input and output bandwidth";
             }
             report.benchmarks.push_back(std::move(e));
         }
     }
-    const auto* best = select_calibration_winner(report, device, "gemv_layout");
+    q8.reset();
+    cache_flush.reset();
+    const auto* best = select_calibration_winner(report, device, kCudaGemvLayoutProbe);
     const int warps = best ? static_cast<int>(best->shape.at("warps")) : 0;
     const int rows = best ? static_cast<int>(best->shape.at("rows_per_warp")) : 0;
 
@@ -771,8 +789,8 @@ void run_cuda_calibration(const DeviceInfo& device, int compute_major, cudaStrea
     };
     std::vector<BenchmarkEntry> prefill;
     for (const auto& tile : tiles) {
-        auto e = calibration_entry(device, "prefill_tile", std::to_string(tile.m) + "x" + std::to_string(tile.n),
-                                   "CUDA prefill tile", "q4_0_wmma", prefill_m);
+        auto e = calibration_entry(device, "fp16_wmma_tile", std::to_string(tile.m) + "x" + std::to_string(tile.n),
+                                   "CUDA FP16 WMMA prefill tile", "q4_0_wmma", prefill_m);
         e.shape["tile_m"] = tile.m;
         e.shape["tile_n"] = tile.n;
         prefill.push_back(std::move(e));
@@ -817,7 +835,7 @@ void run_llm_suite(const RunOptions& opts, const DeviceInfo& device, const Cubla
         weights.fill(static_cast<size_t>(largest_n) * (largest_k / 32) * sizeof(BlockQ8_0), stream) &&
         x.fill(max_m * k * sizeof(half), stream) && y.allocate(max_m * n * sizeof(float));
     const bool tc_ready = inputs_ready && workspace.allocate(workspace_bytes);
-    const auto* best = select_calibration_winner(report, device, "gemv_layout");
+    const auto* best = select_calibration_winner(report, device, kCudaGemvLayoutProbe);
     const int best_warps = best ? static_cast<int>(best->shape.at("warps")) : 4;
     const int best_rows = best ? static_cast<int>(best->shape.at("rows_per_warp")) : 1;
 
@@ -930,84 +948,260 @@ std::vector<DeviceInfo> discover_cuda_devices() {
     return out;
 }
 
-static void run_cuda_profile_transfer(const DeviceInfo& device, cudaStream_t stream,
-                                      cudaEvent_t start, cudaEvent_t stop, RunReport& report) {
-    constexpr size_t mib = 1024 * 1024;
-    constexpr size_t bulk = 64 * mib;
-    const size_t working_set = std::max<size_t>(128 * mib, 3 * device.l2_cache_bytes);
-    struct PinnedBuffer {
-        void* data = nullptr;
-        ~PinnedBuffer() { if (data) cudaFreeHost(data); }
-    } host;
-    CudaBuffer src, dst;
-    const bool gpu_ready = src.fill(working_set, stream) && dst.allocate(working_set);
-    const bool host_ready = cudaMallocHost(&host.data, bulk) == cudaSuccess;
-    if (host_ready) std::memset(host.data, 2, bulk);
+static void run_cuda_cache_ladder(const DeviceInfo& device, cudaStream_t stream, cudaEvent_t start,
+                                  cudaEvent_t stop, RunReport& report) {
+    constexpr uint64_t kib = 1024;
+    const uint64_t cold_bytes = cold_read_bytes(device.backend, device.l2_cache_bytes);
+    std::vector<uint64_t> ladder{4, 16, 64, 256, 1024, 4096, 8192, 16384, 24576, 32768, 49152,
+                                 65536, 98304, 131072, 262144, 524288};
+    for (auto& bytes : ladder) bytes *= kib;
+    ladder.push_back(cold_bytes);
+    std::sort(ladder.begin(), ladder.end());
+    ladder.erase(std::unique(ladder.begin(), ladder.end()), ladder.end());
+
+    CudaBuffer src, sink;
+    const unsigned sms = static_cast<unsigned>(device.sm_count);
+    const unsigned blocks = 4 * sms;
+    const auto capacity = allocate_probe_ladder(ladder, [&](uint64_t bytes) {
+        const auto status = src.try_allocate(bytes);
+        if (status == cudaSuccess) return ProbeAllocation::Ready;
+        cudaGetLastError();
+        return status == cudaErrorMemoryAllocation ? ProbeAllocation::MemoryLimit : ProbeAllocation::Failed;
+    });
+    const auto allocated_bytes = capacity.bytes;
+    bool ready = allocated_bytes && sink.allocate(blocks * sizeof(uint32_t)) &&
+                 cudaMemsetAsync(src.data, 1, allocated_bytes, stream) == cudaSuccess;
+    if (ready) {
+        // Let memory clocks ramp before recording the bandwidth plateau.
+        const auto warm_until = Clock::now() + std::chrono::milliseconds(150);
+        do {
+            for (int i = 0; i < 8; ++i) {
+                cache_ladder_kernel<false><<<blocks, 256, 0, stream>>>(
+                    static_cast<const uint4*>(src.data), static_cast<uint32_t*>(sink.data),
+                    allocated_bytes / sizeof(uint4), 1);
+            }
+            ready = cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess;
+        } while (ready && Clock::now() < warm_until);
+    }
     RunOptions opts;
-    opts.warmup_iters = 2;
-    opts.measured_iters = 5;
-    const auto emit = [&](const char* kind, const char* name, size_t bytes, size_t traffic, bool ready, auto launch) {
+    opts.warmup_iters = kCalibrationWarmups;
+    opts.measured_iters = kCalibrationSamples;
+    bool have_cold_read = false;
+    const auto sample = [&]<bool PerSm>(uint64_t bytes) {
         BenchmarkEntry e;
-        e.id = "cuda" + std::to_string(device.index) + ".transfer." + kind + "." + format_bytes_label(bytes);
-        e.suite = "transfer";
-        e.name = name;
+        e.id = "cuda" + std::to_string(device.index) + (PerSm ? ".cache.l1." : ".cache.read.") +
+               format_bytes_label(bytes);
+        e.suite = "cache";
+        e.name = (PerSm ? "L1 cache ladder " : "Cache ladder ") + format_bytes_label(bytes);
         e.backend = BackendKind::Cuda;
         e.device_index = device.index;
-        e.dtype = "bytes";
-        e.shape["bytes"] = bytes;
-        if (ready) e.timing = measure_cuda(opts, stream, start, stop, []() {}, launch);
-        if (e.timing) e.metrics.achieved_bandwidth_gbps = traffic / (e.timing->median * 1000.0);
-        else {
-            e.status = "fail";
-            e.notes = "CUDA profile transfer allocation, execution or timing failed";
+        e.dtype = "uint4";
+        e.shape["working_set_bytes"] = bytes;
+        constexpr unsigned threads = 256;
+        const unsigned grid = PerSm ? sms : blocks;
+        const uint64_t bytes_per_pass = bytes * (PerSm ? grid : 1);
+        const auto repeats = static_cast<uint32_t>(std::clamp<uint64_t>(
+            (256 * kib * kib) / bytes_per_pass, 1, 4096));
+        e.shape["passes"] = repeats;
+        if (ready && bytes <= allocated_bytes) e.timing = measure_cuda(opts, stream, start, stop, [] {}, [&] {
+            cache_ladder_kernel<PerSm><<<grid, threads, 0, stream>>>(
+                static_cast<const uint4*>(src.data), static_cast<uint32_t*>(sink.data), bytes / sizeof(uint4), repeats);
+            return cudaGetLastError() == cudaSuccess;
+        });
+        if (e.timing) {
+            e.metrics.achieved_bandwidth_gbps = bytes_per_pass * repeats / (e.timing->median * 1000.0);
+            e.metrics.bottleneck = BottleneckKind::BandwidthBound;
+            if (!PerSm && bytes >= cold_bytes) have_cold_read = true;
+        } else if (bytes > allocated_bytes) {
+            mark_probe_unavailable(e, have_cold_read && capacity.memory_limited, "CUDA cache ladder working set allocation failed");
+        } else {
+            mark_probe_unavailable(e, false, "CUDA cache ladder setup, execution or timing failed");
         }
         report.benchmarks.push_back(std::move(e));
     };
-    for (const size_t bytes : {size_t{4096}, bulk}) {
-        emit("pinned_h2d", "Pinned H2D", bytes, bytes, gpu_ready && host_ready, [&]() {
-            return cudaMemcpyAsync(src.data, host.data, bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
-        });
-        emit("pinned_d2h", "Pinned D2H", bytes, bytes, gpu_ready && host_ready, [&]() {
-            return cudaMemcpyAsync(host.data, src.data, bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
-        });
+    for (const auto bytes : ladder) sample.template operator()<false>(bytes);
+    for (const uint64_t kb : {4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 256}) {
+        sample.template operator()<true>(kb * kib);
     }
-    emit("vram_d2d", "VRAM D2D", working_set, 2 * working_set, gpu_ready, [&]() {
-        vram_copy_vec4_kernel<<<256, 256, 0, stream>>>(static_cast<const uint4*>(src.data),
-                                                    static_cast<uint4*>(dst.data), working_set / 16, 0);
-        return cudaGetLastError() == cudaSuccess;
-    });
+}
+
+static void run_cuda_transfers(const DeviceInfo& device, const RunOptions& options, cudaStream_t stream,
+                               cudaStream_t stream2, cudaEvent_t start, cudaEvent_t stop, RunReport& report) {
+    constexpr size_t kib = 1024, mib = kib * kib;
+    const size_t cold = cold_read_bytes(device.backend, device.l2_cache_bytes);
+    const bool full = options.suite_transfer;
+    auto opts = options;
+    if (!full) {
+        opts.warmup_iters = kCalibrationWarmups;
+        opts.measured_iters = kCalibrationSamples;
+    }
+    std::vector<size_t> sizes{4 * kib, 16 * mib, 64 * mib};
+    if (full) {
+        sizes = {4 * kib, 16 * kib, 64 * kib, 256 * kib, mib, 4 * mib, 16 * mib, 64 * mib, 256 * mib};
+        if (!opts.quick) sizes.push_back(512 * mib);
+    }
+
+    enum class Transfer { Pinned, Pageable, Bidirectional, Device, ProfileDevice };
+    const auto probe = [&](Transfer kind, const std::vector<size_t>& rungs) {
+        const bool pinned = kind == Transfer::Pinned || kind == Transfer::Bidirectional;
+        const bool pageable = kind == Transfer::Pageable;
+        const bool two_devices = (!pinned && !pageable) || kind == Transfer::Bidirectional;
+        const bool dedicated = kind == Transfer::ProfileDevice;
+        CudaBuffer a, b;
+        struct PinnedBuffer {
+            void* data = nullptr;
+            ~PinnedBuffer() { if (data) cudaFreeHost(data); }
+        } host;
+        std::vector<uint8_t> page;
+        const auto room = allocate_probe_ladder(rungs, [&](size_t bytes) {
+            auto allocation = a.try_allocate(bytes);
+            if (allocation == cudaSuccess && two_devices) allocation = b.try_allocate(bytes);
+            if (allocation == cudaSuccess && pinned) allocation = cudaMallocHost(&host.data, bytes);
+            if (allocation == cudaSuccess && pageable) {
+                try {
+                    page.assign(bytes, 0x5A);
+                } catch (const std::bad_alloc&) {
+                    allocation = cudaErrorMemoryAllocation;
+                }
+            }
+            if (allocation == cudaSuccess) return ProbeAllocation::Ready;
+            a.reset();
+            b.reset();
+            cudaGetLastError();
+            return allocation == cudaErrorMemoryAllocation ? ProbeAllocation::MemoryLimit : ProbeAllocation::Failed;
+        });
+        const auto capacity = room.bytes;
+        if (host.data) std::memset(host.data, 0x5A, capacity);
+        const bool initialized = capacity && cudaMemsetAsync(a.data, 1, capacity, stream) == cudaSuccess &&
+            (!two_devices || cudaMemsetAsync(b.data, 2, capacity, stream) == cudaSuccess) &&
+            cudaStreamSynchronize(stream) == cudaSuccess;
+        for (const auto bytes : rungs) {
+            const auto emit = [&](const char* suffix, const char* name, size_t traffic, auto launch) {
+                BenchmarkEntry e;
+                const auto label = format_bytes_label(bytes);
+                e.id = "cuda" + std::to_string(device.index) + ".transfer." + suffix + "." + label;
+                e.suite = "transfer";
+                e.name = std::string(name) + " " + label;
+                e.backend = BackendKind::Cuda;
+                e.device_index = device.index;
+                e.dtype = "bytes";
+                e.shape["bytes"] = bytes;
+                if (bytes > capacity) {
+                    const bool optional = room.memory_limited && (capacity > 0 || dedicated);
+                    mark_probe_unavailable(e, optional, "CUDA transfer buffer allocation failed");
+                } else if (initialized) {
+                    if (kind == Transfer::Bidirectional) {
+                        std::vector<double> samples;
+                        for (int it = -opts.warmup_iters; it < opts.measured_iters; ++it) {
+                            const auto begin = Clock::now();
+                            const bool ok = launch();
+                            if (it >= 0) samples.push_back(ok
+                                ? std::chrono::duration<double, std::micro>(Clock::now() - begin).count() : -1.0);
+                        }
+                        e.timing = compute_timing_stats(samples, "us");
+                    } else {
+                        e.timing = measure_cuda(opts, stream, start, stop, [] {}, launch);
+                    }
+                    if (has_valid_measurement(e)) {
+                        e.metrics.achieved_bandwidth_gbps = traffic / (e.timing->median * 1000.0);
+                        e.metrics.bottleneck = bytes < 256 * kib ? BottleneckKind::LaunchBound : BottleneckKind::BandwidthBound;
+                    } else {
+                        mark_probe_unavailable(e, false, "CUDA transfer execution or timing failed");
+                    }
+                } else {
+                    mark_probe_unavailable(e, false, "CUDA transfer buffer initialization failed");
+                }
+                report.benchmarks.push_back(std::move(e));
+            };
+            if (kind == Transfer::Pinned || pageable) {
+                void* cpu = pinned ? host.data : page.data();
+                emit(pinned ? "pinned_h2d" : "pageable_h2d", pinned ? "Pinned H2D" : "Pageable H2D", bytes, [&] {
+                    return cudaMemcpyAsync(a.data, cpu, bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+                });
+                emit(pinned ? "pinned_d2h" : "pageable_d2h", pinned ? "Pinned D2H" : "Pageable D2H", bytes, [&] {
+                    return cudaMemcpyAsync(cpu, a.data, bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+                });
+            } else if (kind == Transfer::Bidirectional) {
+                emit("bidir", "Bidir H2D+D2H", bytes, [&] {
+                    const auto h2d = cudaMemcpyAsync(a.data, host.data, bytes / 2, cudaMemcpyHostToDevice, stream);
+                    const auto d2h = cudaMemcpyAsync(static_cast<uint8_t*>(host.data) + bytes / 2, b.data,
+                                                    bytes / 2, cudaMemcpyDeviceToHost, stream2);
+                    const auto sync_h2d = cudaStreamSynchronize(stream);
+                    const auto sync_d2h = cudaStreamSynchronize(stream2);
+                    return h2d == cudaSuccess && d2h == cudaSuccess &&
+                           sync_h2d == cudaSuccess && sync_d2h == cudaSuccess;
+                });
+            } else {
+                emit(dedicated ? "vram_d2d.profile" : "vram_d2d",
+                     dedicated ? "VRAM D2D profile" : "VRAM D2D", 2 * bytes, [&] {
+                    vram_copy_vec4_kernel<<<256, 256, 0, stream>>>(static_cast<const uint4*>(a.data),
+                                                                static_cast<uint4*>(b.data), bytes / 16, 0);
+                    return cudaGetLastError() == cudaSuccess;
+                });
+            }
+        }
+    };
+    probe(Transfer::Pinned, sizes);
+    probe(Transfer::ProfileDevice, {cold});
+    if (full) {
+        probe(Transfer::Pageable, sizes);
+        probe(Transfer::Bidirectional, sizes);
+        probe(Transfer::Device, sizes);
+    }
 }
 
 static void run_cuda_profile_gemm(const DeviceInfo& device, const CublasLtDyn& lt, cudaStream_t stream,
-                                  cudaEvent_t start, cudaEvent_t stop, RunReport& report) {
+                                  cudaEvent_t start, cudaEvent_t stop, RunReport& report,
+                                  bool probe_fp32 = true) {
     constexpr int m = 512, n = 4096, k = 4096;
     constexpr size_t ws_bytes = 16 * 1024 * 1024;
-    CudaBuffer w, x, y, workspace;
-    const bool ready = w.fill(n * k * sizeof(half), stream) && x.fill(m * k * sizeof(half), stream) &&
-                       y.allocate(m * n * sizeof(float)) && workspace.allocate(ws_bytes);
     RunOptions opts;
-    opts.warmup_iters = 1;
-    opts.measured_iters = 3;
-    for (const bool int8 : {false, true}) {
+    opts.warmup_iters = kCalibrationWarmups;
+    opts.measured_iters = kCalibrationSamples;
+    for (const std::string_view dtype : {"fp16", "int8", "fp32"}) {
+        const bool fp32 = dtype == "fp32";
+        if (fp32 && !probe_fp32) continue;
+        const bool int8 = dtype == "int8";
+        const size_t elem_bytes = fp32 ? sizeof(float) : int8 ? sizeof(int8_t) : sizeof(half);
+        CudaBuffer w, x, y, workspace;
+        const bool ready = w.fill(n * k * elem_bytes, stream) && x.fill(m * k * elem_bytes, stream) &&
+                           y.allocate(m * n * sizeof(float));
+        const bool workspace_ready = ready && workspace.allocate(ws_bytes);
+
         BenchmarkEntry e;
         e.suite = "gemm";
-        e.name = int8 ? "Profile INT8 Tensor Core GEMM" : "Profile FP16 Tensor Core GEMM";
-        e.dtype = int8 ? "int8" : "fp16";
+        e.name = fp32 ? "Profile FP32 GEMM" :
+                 int8 ? "Profile INT8 Tensor Core GEMM" : "Profile FP16 Tensor Core GEMM";
+        e.dtype = dtype;
         e.id = "cuda" + std::to_string(device.index) + ".gemm.profile." + e.dtype;
         e.backend = BackendKind::Cuda;
         e.device_index = device.index;
         e.shape = {{"M", m}, {"N", n}, {"K", k}};
         TensorCoreMatmul matmul(lt);
-        const auto status = ready ? matmul.prepare(m, n, k, int8, ws_bytes) : CUBLAS_STATUS_ALLOC_FAILED;
+        auto status = CUBLAS_STATUS_ALLOC_FAILED;
+        if (workspace_ready) {
+            status = fp32
+                ? matmul.prepare(m, n, k, CUDA_R_32F, CUDA_R_32F, CUBLAS_COMPUTE_32F, CUDA_R_32F, ws_bytes)
+                : matmul.prepare(m, n, k, int8, ws_bytes);
+        }
         if (status == CUBLAS_STATUS_SUCCESS) {
             e.timing = measure_cuda(opts, stream, start, stop, []() {}, [&]() {
                 return matmul.run(w.data, x.data, y.data, workspace.data, stream);
             });
+        } else if (fp32 && ready) {
+            cudaGetLastError();
+            e.timing = measure_cuda(opts, stream, start, stop, []() {}, [&]() {
+                gemm_fp32_tiled_kernel<<<dim3(n / 16, m / 16), dim3(16, 16), 0, stream>>>(
+                    static_cast<const float*>(x.data), static_cast<const float*>(w.data),
+                    static_cast<float*>(y.data), m, n, k);
+                return cudaGetLastError() == cudaSuccess;
+            });
+            if (e.timing) e.notes = "Tiled FP32 GEMM";
         }
         if (e.timing) {
             e.metrics.achieved_tflops = 2.0 * m * n * k / (e.timing->median * 1e6);
-            e.metrics.extra_strings["compute_path"] = "tensor_core";
-        } else if (algorithm_unavailable(status)) {
+            if (!fp32) e.metrics.extra_strings["compute_path"] = "tensor_core";
+        } else if (!fp32 && algorithm_unavailable(status)) {
             e.status = "skip";
             e.expected_skip = true;
             e.notes = "No supported cuBLASLt Tensor Core algorithm for this shape and dtype";
@@ -1026,7 +1220,10 @@ DeviceProfile probe_cuda_profile(const DeviceInfo& device, const HostInfo& host)
     if (cudaSetDevice(device.index) != cudaSuccess) return make_device_profile(report, device);
     cudaEvent_t start = nullptr, stop = nullptr;
     if (cudaEventCreate(&start) == cudaSuccess && cudaEventCreate(&stop) == cudaSuccess) {
-        run_cuda_profile_transfer(device, nullptr, start, stop, report);
+        run_cuda_cache_ladder(device, nullptr, start, stop, report);
+        RunOptions probe_options;
+        probe_options.suite_transfer = false;
+        run_cuda_transfers(device, probe_options, nullptr, nullptr, start, stop, report);
         CublasLtDyn lt;
         lt.init();
         run_cuda_profile_gemm(device, lt, nullptr, start, stop, report);
@@ -1113,13 +1310,6 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
             return static_cast<double>(ms) * 1000.0;
         };
 
-        RooflineDiagnostic roof;
-        roof.backend = BackendKind::Cuda;
-        roof.device_index = dev_idx;
-        roof.device_name = prop.name;
-        double measured_peak_bw = 0.0;
-        double measured_peak_fp16 = 0.0;
-        double measured_peak_fp32 = 0.0;
         auto run_t0 = Clock::now();
         auto add_nvml_sample = [&](TimingStats& ts) {
             if (nvml.matches_pci_bus_id(device.pci_bus_id)) {
@@ -1128,216 +1318,16 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
             }
         };
 
-        if (profile_probes && !opts.suite_transfer) run_cuda_profile_transfer(device, stream, ev0, ev1, report);
-        if (profile_probes && !opts.suite_gemm) run_cuda_profile_gemm(device, lt, stream, ev0, ev1, report);
+        if (profile_probes || opts.suite_cache) {
+            run_cuda_cache_ladder(device, stream, ev0, ev1, report);
+        }
+        if (profile_probes || opts.suite_transfer) {
+            run_cuda_transfers(device, opts, stream, stream2, ev0, ev1, report);
+        }
+        if (profile_probes || opts.suite_gemm || opts.suite_llm) {
+            run_cuda_profile_gemm(device, lt, stream, ev0, ev1, report, !opts.suite_gemm);
+        }
         if (profile_probes || opts.suite_llm) run_cuda_calibration(device, prop.major, stream, time_cuda_event_us, report);
-
-        // (a) Transfer ladder (4KB -> 512MB)
-        if (opts.suite_transfer) {
-            std::vector<uint64_t> sizes = {
-                4ULL * 1024, 16ULL * 1024, 64ULL * 1024, 256ULL * 1024,
-                1024ULL * 1024, 4ULL * 1024 * 1024, 16ULL * 1024 * 1024,
-                64ULL * 1024 * 1024, 256ULL * 1024 * 1024, 512ULL * 1024 * 1024
-            };
-            if (opts.quick) sizes.pop_back();
-            std::vector<uint8_t> h_page;
-            void* h_pinned = nullptr;
-            void *d_a = nullptr, *d_b = nullptr;
-            size_t free_bytes = 0, total_bytes = 0;
-            const auto memory_info = cudaMemGetInfo(&free_bytes, &total_bytes);
-            if (memory_info != cudaSuccess) cudaGetLastError();
-            struct AllocationLimit {
-                std::string reason;
-                bool memory_budget;
-            };
-            std::map<uint64_t, AllocationLimit> unavailable;
-            uint64_t max_sz = 0;
-            for (auto it = sizes.rbegin(); it != sizes.rend(); ++it) {
-                const auto sz = *it;
-                if (memory_info == cudaSuccess && sz > free_bytes / 2) {
-                    unavailable[sz] = {"Two device buffers exceed available CUDA memory (" +
-                                       std::to_string(free_bytes / (1024 * 1024)) + " MiB free)", true};
-                    continue;
-                }
-                auto allocation = cudaMalloc(&d_a, sz);
-                const char* buffer = "first device buffer";
-                if (allocation == cudaSuccess) {
-                    buffer = "second device buffer";
-                    allocation = cudaMalloc(&d_b, sz);
-                }
-                if (allocation == cudaSuccess) {
-                    buffer = "pinned host buffer";
-                    allocation = cudaHostAlloc(&h_pinned, sz, cudaHostAllocDefault);
-                }
-                if (allocation != cudaSuccess) {
-                    unavailable[sz] = {std::string("Could not allocate ") + buffer + ": " + cudaGetErrorString(allocation),
-                                       allocation == cudaErrorMemoryAllocation};
-                } else {
-                    try {
-                        h_page.assign(sz, 0x5A);
-                        std::memset(h_pinned, 0x5A, sz);
-                        max_sz = sz;
-                        break;
-                    } catch (const std::bad_alloc&) {
-                        unavailable[sz] = {"Could not allocate pageable host buffer", true};
-                    }
-                }
-                if (h_pinned) cudaFreeHost(h_pinned);
-                if (d_a) cudaFree(d_a);
-                if (d_b) cudaFree(d_b);
-                h_pinned = d_a = d_b = nullptr;
-                cudaGetLastError();
-            }
-
-            std::vector<std::pair<uint64_t, double>> pinned_fit;
-            for (uint64_t sz : sizes) {
-                auto transfer_entry = [&](const char* kind, const char* label) {
-                    BenchmarkEntry e;
-                    e.id = dev_prefix + ".transfer." + kind + "." + format_bytes_label(sz);
-                    e.suite = "transfer";
-                    e.name = std::string(label) + " " + format_bytes_label(sz);
-                    e.backend = BackendKind::Cuda;
-                    e.device_index = dev_idx;
-                    e.dtype = "bytes";
-                    e.shape["bytes"] = static_cast<int64_t>(sz);
-                    return e;
-                };
-                if (sz > max_sz) {
-                    for (const auto& [kind, label] : {std::pair{"pageable_h2d", "Pageable H2D"},
-                         {"pageable_d2h", "Pageable D2H"}, {"pinned_h2d", "Pinned H2D"},
-                         {"pinned_d2h", "Pinned D2H"}, {"bidir", "Bidir H2D+D2H"}, {"vram_d2d", "VRAM D2D"}}) {
-                        auto e = transfer_entry(kind, label);
-                        const auto& limit = unavailable.at(sz);
-                        e.expected_skip = max_sz > 0 && limit.memory_budget;
-                        e.status = e.expected_skip ? "skip" : "fail";
-                        e.notes = limit.reason;
-                        if (e.expected_skip) e.skip_reason = "memory_budget";
-                        report.benchmarks.push_back(std::move(e));
-                    }
-                    continue;
-                }
-                std::vector<double> s_pg_h2d, s_pg_d2h, s_pin_h2d, s_pin_d2h, s_bidir, s_d2d;
-                for (int it = -warmup; it < iters; ++it) {
-                    double u_pgh = time_cuda_event_us([&]() {
-                        return cudaMemcpyAsync(d_a, h_page.data(), sz, cudaMemcpyHostToDevice, stream) == cudaSuccess;
-                    });
-                    double u_pgd = time_cuda_event_us([&]() {
-                        return cudaMemcpyAsync(h_page.data(), d_a, sz, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
-                    });
-                    double u_pnh = time_cuda_event_us([&]() {
-                        return cudaMemcpyAsync(d_a, h_pinned, sz, cudaMemcpyHostToDevice, stream) == cudaSuccess;
-                    });
-                    double u_pnd = time_cuda_event_us([&]() {
-                        return cudaMemcpyAsync(h_pinned, d_a, sz, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
-                    });
-                    double u_d2d = time_cuda_event_us([&]() {
-                        vram_copy_vec4_kernel<<<256, 256, 0, stream>>>(
-                            static_cast<const uint4*>(d_a), static_cast<uint4*>(d_b), sz / 16ULL, 0u);
-                    });
-                    // Concurrent bidirectional H2D + D2H across 2 streams
-                    auto b0 = Clock::now();
-                    const auto h2d = cudaMemcpyAsync(d_a, h_pinned, sz / 2, cudaMemcpyHostToDevice, stream);
-                    const auto d2h = cudaMemcpyAsync(static_cast<uint8_t*>(h_pinned) + sz / 2,
-                                      static_cast<uint8_t*>(d_b) + sz / 2, sz / 2, cudaMemcpyDeviceToHost, stream2);
-                    const auto sync_h2d = cudaStreamSynchronize(stream);
-                    const auto sync_d2h = cudaStreamSynchronize(stream2);
-                    const bool copied = h2d == cudaSuccess && d2h == cudaSuccess &&
-                                        sync_h2d == cudaSuccess && sync_d2h == cudaSuccess;
-                    const double u_bi = copied ? std::chrono::duration<double, std::micro>(Clock::now() - b0).count() : -1.0;
-
-                    if (it >= 0) {
-                        s_pg_h2d.push_back(u_pgh);
-                        s_pg_d2h.push_back(u_pgd);
-                        s_pin_h2d.push_back(u_pnh);
-                        s_pin_d2h.push_back(u_pnd);
-                        s_d2d.push_back(u_d2d);
-                        s_bidir.push_back(u_bi);
-                    }
-                }
-                auto add_xfer = [&](const char* kind, const char* label, const std::vector<double>& smp, uint64_t bytes_traffic, bool record_bw) {
-                    auto ts = compute_timing_stats(smp, "us");
-                    add_nvml_sample(ts);
-                    double bw = ts.median > 0.0 ? static_cast<double>(bytes_traffic) / (ts.median * 1000.0) : 0.0;
-                    if (record_bw) measured_peak_bw = std::max(measured_peak_bw, bw);
-                    auto e = transfer_entry(kind, label);
-                    e.timing = ts;
-                    e.metrics.achieved_bandwidth_gbps = bw;
-                    e.metrics.bottleneck = (sz < 256ULL * 1024) ? BottleneckKind::LaunchBound : BottleneckKind::BandwidthBound;
-                    report.benchmarks.push_back(std::move(e));
-                    return ts.median;
-                };
-                add_xfer("pageable_h2d", "Pageable H2D", s_pg_h2d, sz, false);
-                add_xfer("pageable_d2h", "Pageable D2H", s_pg_d2h, sz, false);
-                double med_pin = add_xfer("pinned_h2d", "Pinned H2D", s_pin_h2d, sz, false);
-                if (med_pin > 0.0) pinned_fit.push_back({sz, med_pin});
-                add_xfer("pinned_d2h", "Pinned D2H", s_pin_d2h, sz, false);
-                add_xfer("bidir", "Bidir H2D+D2H", s_bidir, sz, false);
-                add_xfer("vram_d2d", "VRAM D2D", s_d2d, sz * 2ULL, sz >= 64ULL * 1024 * 1024);
-            }
-            auto [t0_us, asymp_bw] = fit_transfer_model(pinned_fit);
-            roof.dma_startup_latency_us = t0_us;
-            roof.dma_asymp_bw_gbps = asymp_bw;
-
-            if (h_pinned) cudaFreeHost(h_pinned);
-            if (d_a) cudaFree(d_a);
-            if (d_b) cudaFree(d_b);
-        }
-
-        // (b) Cache & memory hierarchy ladder (4KB -> 512MB)
-        if (opts.suite_cache) {
-            uint64_t max_ws = 512ULL * 1024 * 1024;
-            void* d_ws = nullptr;
-            uint32_t* d_sink = nullptr;
-            const unsigned blocks = prop.multiProcessorCount * 4;
-            if (cudaMalloc(&d_ws, max_ws) == cudaSuccess &&
-                cudaMalloc(&d_sink, blocks * sizeof(*d_sink)) == cudaSuccess) {
-                cudaMemset(d_ws, 1, max_ws);
-                auto sample_ladder = [&](uint64_t ws, bool per_sm) {
-                    const unsigned grid = per_sm ? prop.multiProcessorCount : blocks;
-                    const uint64_t bytes_per_pass = ws * (per_sm ? grid : 1);
-                    const auto repeats = static_cast<uint32_t>(
-                        std::clamp<uint64_t>((256ULL * 1024 * 1024) / bytes_per_pass, 1, 4096));
-                    std::vector<double> smp;
-                    for (int it = -warmup; it < iters; ++it) {
-                        double us = time_cuda_event_us([&]() {
-                            if (per_sm) {
-                                cache_ladder_kernel<true><<<grid, 256, 0, stream>>>(
-                                    static_cast<const uint4*>(d_ws), d_sink, ws / 16, repeats);
-                            } else {
-                                cache_ladder_kernel<false><<<grid, 256, 0, stream>>>(
-                                    static_cast<const uint4*>(d_ws), d_sink, ws / 16, repeats);
-                            }
-                        });
-                        if (it >= 0) smp.push_back(us);
-                    }
-                    auto ts = compute_timing_stats(smp, "us");
-                    const double bw = static_cast<double>(bytes_per_pass * repeats) / (ts.median * 1000.0);
-                    if (!per_sm && ws >= 128ULL * 1024 * 1024 && ts.median > 0.0) {
-                        measured_peak_bw = std::max(measured_peak_bw, bw);
-                    }
-
-                    BenchmarkEntry e;
-                    e.id = dev_prefix + (per_sm ? ".cache.l1." : ".cache.read.") + format_bytes_label(ws);
-                    e.suite = "cache";
-                    e.name = (per_sm ? "L1 cache ladder " : "Cache ladder ") + format_bytes_label(ws);
-                    e.backend = BackendKind::Cuda;
-                    e.device_index = dev_idx;
-                    e.dtype = "uint4";
-                    e.shape["working_set_bytes"] = static_cast<int64_t>(ws);
-                    e.timing = ts;
-                    e.metrics.achieved_bandwidth_gbps = bw;
-                    e.metrics.bottleneck = BottleneckKind::BandwidthBound;
-                    report.benchmarks.push_back(std::move(e));
-                };
-                for (uint64_t kb : {4, 16, 64, 256, 1024, 4096, 8192, 16384, 24576, 32768, 49152, 65536,
-                                    98304, 131072, 262144, 524288}) sample_ladder(kb * 1024, false);
-                for (uint64_t kb : {4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 256}) {
-                    sample_ladder(kb * 1024, true);
-                }
-            }
-            if (d_ws) cudaFree(d_ws);
-            if (d_sink) cudaFree(d_sink);
-        }
 
         // (c) Launch & submission floor: 1x sync vs 1000x async vs CUDA Graph capture/replay
         if (opts.suite_launch || profile_probes) {
@@ -1408,8 +1398,6 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
             if (graph_exec && ts_gr.median > 0.0) split.speedup_factor = ts_aw.median / ts_gr.median;
             ts_aw.graph_split = split;
 
-            roof.launch_floor_us = ts1.median;
-            roof.graph_replay_us = graph_exec ? ts_gr.median : 0.0;
 
             BenchmarkEntry e1;
             e1.id = dev_prefix + ".launch.single";
@@ -1559,8 +1547,6 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
                     double bytes = static_cast<double>(dt.elem_bytes) * (static_cast<double>(cfg.M) * cfg.K + static_cast<double>(cfg.K) * cfg.N)
                                  + 4.0 * static_cast<double>(cfg.M) * cfg.N;
                     double tf = ts.median > 0.0 ? flops / (ts.median * 1e6) : 0.0;
-                    if (std::string(dt.name) == "fp32") measured_peak_fp32 = std::max(measured_peak_fp32, tf);
-                    if (fp16 && tensor_core) measured_peak_fp16 = std::max(measured_peak_fp16, tf);
 
                     e.timing = ts;
                     e.metrics.achieved_tflops = tf;
@@ -1635,9 +1621,6 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
                         add_nvml_sample(ts);
                         double bytes = static_cast<double>(g.N) * g.K * bpw + 4.0 * (static_cast<double>(M) * g.K + static_cast<double>(M) * g.N);
                         double flops = 2.0 * M * g.N * g.K;
-                        double bw = bytes / (ts.median * 1000.0);
-                        double tf = flops / (ts.median * 1e6);
-                        double tok_s = (bw / model_gb_8b) * M;
                         BenchmarkEntry e;
                         e.id = dev_prefix + ".gemv." + dtype_name + ".m" + std::to_string(M) + "." + g.label;
                         e.suite = "gemv";
@@ -1646,13 +1629,18 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
                         e.device_index = dev_idx;
                         e.dtype = dtype_name;
                         e.shape = {{"M", M}, {"N", g.N}, {"K", g.K}};
-                        e.timing = ts;
-                        e.metrics.achieved_bandwidth_gbps = bw;
-                        e.metrics.achieved_tflops = tf;
-                        if (measured_peak_bw > 0.0) e.metrics.theoretical_ceiling_pct = 100.0 * bw / measured_peak_bw;
-                        e.metrics.arithmetic_intensity_flops_per_byte = flops / bytes;
-                        e.metrics.decode_tok_per_s = tok_s;
-                        e.metrics.bottleneck = BottleneckKind::BandwidthBound;
+                        if (positive_finite(ts.median)) {
+                            e.timing = std::move(ts);
+                            const double bw = bytes / (e.timing->median * 1000.0);
+                            e.metrics.achieved_bandwidth_gbps = bw;
+                            e.metrics.achieved_tflops = flops / (e.timing->median * 1e6);
+                            e.metrics.arithmetic_intensity_flops_per_byte = flops / bytes;
+                            e.metrics.decode_tok_per_s = bw / model_gb_8b * M;
+                            e.metrics.bottleneck = BottleneckKind::BandwidthBound;
+                        } else {
+                            e.status = "fail";
+                            e.notes = "CUDA GEMV did not produce a positive event median";
+                        }
                         report.benchmarks.push_back(std::move(e));
                     };
                     emit_gemv("fp16", s_fp16, 2.0, 16.0);
@@ -1666,14 +1654,7 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
         }
 
         if (opts.suite_llm) {
-            const auto first = report.benchmarks.size();
             run_llm_suite(opts, device, lt, stream, ev0, ev1, flush_l2, report);
-            for (size_t i = first; i < report.benchmarks.size(); ++i) {
-                const auto& entry = report.benchmarks[i];
-                if (entry.dtype == "fp16_tc") {
-                    measured_peak_fp16 = std::max(measured_peak_fp16, entry.metrics.achieved_tflops.value_or(0.0));
-                }
-            }
         }
 
         // (e) Context-scaling probe (512 -> 64K)
@@ -1729,10 +1710,6 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
                 eg.dtype = "fp16";
                 eg.shape = {{"seq_len", seq}, {"kv_heads", n_kv_heads}, {"q_heads", n_q_heads}, {"head_dim", head_dim}};
                 eg.timing = ts_gqa;
-                eg.metrics.achieved_bandwidth_gbps = static_cast<double>(gqa_bytes) / (ts_gqa.median * 1000.0);
-                eg.metrics.arithmetic_intensity_flops_per_byte = (4.0 * n_q_heads * seq * head_dim) / static_cast<double>(gqa_bytes);
-                eg.metrics.bottleneck = BottleneckKind::BandwidthBound;
-                report.benchmarks.push_back(std::move(eg));
 
                 uint64_t gdn_bytes = 2ULL * gdn_heads * head_dim * head_dim * 4ULL;
                 BenchmarkEntry ed;
@@ -1744,11 +1721,9 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
                 ed.dtype = "fp32";
                 ed.shape = {{"seq_len", seq}, {"heads", gdn_heads}, {"head_dim", head_dim}};
                 ed.timing = ts_gdn;
-                ed.metrics.achieved_bandwidth_gbps = static_cast<double>(gdn_bytes) / (ts_gdn.median * 1000.0);
-                ed.metrics.arithmetic_intensity_flops_per_byte = (6.0 * gdn_heads * head_dim * head_dim) / static_cast<double>(gdn_bytes);
-                ed.metrics.speedup_vs_baseline = ts_gqa.median / std::max(1e-6, ts_gdn.median);
-                ed.metrics.baseline_id = dev_prefix + ".context.gqa_kv.seq" + std::to_string(seq);
-                ed.metrics.bottleneck = BottleneckKind::BandwidthBound;
+                record_context_metrics(eg, gqa_bytes, 4.0 * n_q_heads * seq * head_dim,
+                                       ed, gdn_bytes, 6.0 * gdn_heads * head_dim * head_dim);
+                report.benchmarks.push_back(std::move(eg));
                 report.benchmarks.push_back(std::move(ed));
             }
 
@@ -1759,22 +1734,6 @@ void run_cuda_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunRep
             if (dS) cudaFree(dS);
             if (dQKV) cudaFree(dQKV);
             if (dGO) cudaFree(dGO);
-        }
-
-        roof.measured_peak_bw_gbps = measured_peak_bw;
-        roof.measured_peak_tflops_fp16 = measured_peak_fp16;
-        roof.measured_peak_tflops_fp32 = measured_peak_fp32;
-        if (measured_peak_bw > 0.0) {
-            roof.ridge_point_fp16 = (measured_peak_fp16 * 1000.0) / measured_peak_bw;
-            roof.ridge_point_fp32 = (measured_peak_fp32 * 1000.0) / measured_peak_bw;
-        }
-        report.rooflines.push_back(std::move(roof));
-        for (auto& d : report.devices) {
-            if (d.backend == BackendKind::Cuda && d.index == dev_idx) {
-                d.peak_bandwidth_gbps = measured_peak_bw;
-                d.peak_tflops_fp16 = measured_peak_fp16;
-                d.peak_tflops_fp32 = measured_peak_fp32;
-            }
         }
 
         if (d_flush_src) cudaFree(d_flush_src);
