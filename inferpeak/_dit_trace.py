@@ -165,6 +165,15 @@ def union_us(ranges):
     return total
 
 
+def _activity_id(event, name):
+    args = event.get("args", {})
+    for key in (name, name + " id", name + "Id", name.title()):
+        value = args.get(key)
+        if type(value) in (int, str) and value != "":
+            return str(value)
+    return None
+
+
 @dataclass
 class Observation:
     category: str
@@ -247,8 +256,8 @@ def observations(events, device, *, scope=None):
             size = args.get("bytes")
             obs = Observation(OFFLOAD, name, Work(logical_bytes=size if isinstance(size, int) and size >= 0 else None))
             groups[OFFLOAD, i] = obs
-            if owner is not None or launch is not None:
-                copies[owner, launch if owner is None else None].append((launch, obs))
+            if launch is not None and (scope is None or not roots.isdisjoint(ancestry(launch_owner))):
+                copies[launch].append((event, obs))
         else:
             semantic, native = [], None
             for p in ancestry(owner):
@@ -289,17 +298,54 @@ def observations(events, device, *, scope=None):
             obs.kernels.add(name)
         obs.gpu.append((event["ts"], event["ts"] + event["dur"]))
 
-    # Blocking .to() can enqueue an async DMA then synchronize the same
-    # ATen copy scope. Keep host costs separate from GPU intervals and wall time.
-    api_by_owner = defaultdict(list)
-    for i, event in runtime:
-        api_by_owner[parent(i, event.get("args", {}))].append((i, event))
-    for (owner, standalone_launch), items in copies.items():
-        launches = {launch: obs for launch, obs in items if launch is not None}
-        apis = api_by_owner[owner] if owner is not None else [(standalone_launch, events[standalone_launch])]
-        for idx, api in apis:
-            if idx in launches:
-                launches[idx].host_copy_api_us += api["dur"]
-            elif owner is not None and ("StreamSynchronize" in api["name"] or "EventSynchronize" in api["name"]):
-                items[-1][1].host_copy_wait_us += api["dur"]
+    copies_by_stream = defaultdict(list)
+    for launch, items in copies.items():
+        api = events[launch]
+        items[0][1].host_copy_api_us += api["dur"]
+        for activity, obs in items:
+            stream = _activity_id(activity, "stream") or _activity_id(api, "stream")
+            if stream is not None:
+                copies_by_stream[api["pid"], stream].append((launch, activity, obs))
+
+    # Kineto can omit synchronization handles. An immediately following stream
+    # synchronization in a single ATen copy scope then identifies PyTorch's
+    # blocking copy pattern. Outside that scope a stream or event ID is required.
+    event_records, previous = {}, {}
+    waits_by_thread = defaultdict(list)
+    for i, api in sorted(runtime, key=lambda row: row[1]["ts"]):
+        owner = parent(i, api.get("args", {}))
+        if scope is not None and roots.isdisjoint(ancestry(owner)):
+            continue
+        name, pid = api["name"], api["pid"]
+        owner_key = pid, api["tid"], owner
+        last = previous.get(owner_key)
+        previous[owner_key] = i
+        stream, event = _activity_id(api, "stream"), _activity_id(api, "event")
+        if "EventRecord" in name and stream is not None and event is not None:
+            event_records[pid, event] = stream, api["ts"], api["ts"] + api["dur"]
+        elif "StreamSynchronize" in name or "EventSynchronize" in name:
+            start = api["ts"]
+            latest_launch = start
+            if "EventSynchronize" in name:
+                stream, latest_launch, recorded = event_records.get((pid, event), (None, None, None))
+                if recorded is None or recorded > start:
+                    continue
+            if stream is not None:
+                candidates = copies_by_stream[pid, stream]
+            elif (last in copies and owner is not None
+                  and events[owner]["name"] in {"aten::copy", "aten::copy_", "aten::_to_copy"}):
+                candidates = [(last, activity, obs) for activity, obs in copies[last]]
+            else:
+                continue
+            stop = start + api["dur"]
+            for launch, activity, obs in candidates:
+                launch_api = events[launch]
+                copy_end = activity["ts"] + activity["dur"]
+                if launch_api["ts"] + launch_api["dur"] <= latest_launch and start < copy_end <= stop + 0.05:
+                    a, b = max(start, activity["ts"]), min(stop, copy_end)
+                    if a < b:
+                        waits_by_thread[pid, api["tid"]].append((a, b, obs))
+    # Nested runtime and driver synchronizations can cover the same interval.
+    for spans in waits_by_thread.values():
+        spans[-1][2].host_copy_wait_us += union_us((a, b) for a, b, _ in spans)
     return TraceObservations(list(groups.values()), unattributed)

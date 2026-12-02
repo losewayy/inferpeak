@@ -56,9 +56,9 @@ class TraceTests(unittest.TestCase):
             event("cpu_op", "aten::_softmax", 39, 20, **ext(3)),
             event("kernel", "gemm", 120, 40, device=0, correlation=10),  # link via launch stack
             event("kernel", "softmax", 160, 10, device=0, **ext(3)),
-            event("cpu_op", "aten::copy_", 5, 50, tid=5, **ext(4)),
+            event("cpu_op", "aten::copy_", 5, 195, tid=5, **ext(4)),
             event("cuda_runtime", "cudaMemcpyAsync", 6, 3, tid=5, correlation=11, **ext(4)),
-            event("cuda_runtime", "cudaStreamSynchronize", 9, 25, tid=5, **ext(4)),
+            event("cuda_runtime", "cudaStreamSynchronize", 149, 45, tid=5, **ext(4)),
             event("gpu_memcpy", "Memcpy HtoD (Pinned -> Device)", 150, 40, device=0, correlation=11, bytes=32000),
             event("gpu_memcpy", "Memcpy HtoD (Pinned -> Device)", 120, 60, device=1, bytes=64000),
             event("gpu_memcpy", "Memcpy DtoH", 190, 20, device=0, bytes=32000, **ext(4)),
@@ -74,7 +74,7 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(c["bytes"], 32000)
         self.assertAlmostEqual(c["achieved_gbps"], 0.8)
         self.assertAlmostEqual(c["host_copy_api_ms"], 0.003)
-        self.assertAlmostEqual(c["host_copy_wait_ms"], 0.025)
+        self.assertAlmostEqual(c["host_copy_wait_ms"], 0.04)
         self.assertAlmostEqual(r["timing"]["gpu_active_ms"], 0.09)
         self.assertAlmostEqual(r["timing"]["category_overlap_ms"], 0.02)
         self.assertAlmostEqual(rows[OTHER]["gpu_active_ms"], 0.02)
@@ -101,6 +101,23 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(op.work.precision, "fp16")
         self.assertEqual(op.work.flops, 2 * 128 * 64 * 32)
         self.assertAlmostEqual(union_us(op.gpu), 20)
+
+    def test_copy_wait_requires_ordered_stream_or_event_dependency(self):
+        events = [
+            event("user_annotation", STEP_SCOPE, 100, 1100),
+            event("cuda_runtime", "cudaEventSynchronize", 101, 999, event=9),
+            event("cuda_runtime", "cudaMemcpyAsync", 1110, 3, correlation=42),
+            event("gpu_memcpy", "Memcpy HtoD", 1120, 20, device=0, correlation=42, bytes=32, stream=1),
+            event("cuda_runtime", "cudaEventRecord", 1114, 1, event=9, stream=1),
+            event("cuda_runtime", "cudaStreamSynchronize", 1116, 40, stream=2),
+            event("cuda_runtime", "cudaEventSynchronize", 1117, 26, event=9),
+            event("cuda_driver", "cuEventSynchronize", 1118, 24, event=9),
+            event("cuda_runtime", "cudaStreamSynchronize", 1145, 20, stream=1),
+        ]
+        [copy] = observations(list(reversed(events)), 0, scope=STEP_SCOPE).operators
+        self.assertEqual((copy.category, copy.host_copy_api_us, copy.host_copy_wait_us), (OFFLOAD, 3, 20))
+        [early] = observations(events[:4], 0, scope=STEP_SCOPE).operators
+        self.assertEqual(early.host_copy_wait_us, 0)
 
     def test_only_correlated_step_work_is_attributed_even_across_cuda_streams(self):
         events = [
@@ -253,10 +270,10 @@ class CudaTests(unittest.TestCase):
             self.assertGreater(rows[ELEMENTWISE]["achieved_gbps"], 0)
             self.assertIn("PCIe transfer", format_table(r))
 
-            host = torch.ones(1024).pin_memory()
+            host = torch.ones(1024**2, dtype=torch.float32, pin_memory=True)
             _, blocking = measure_step(lambda: host.to("cuda", non_blocking=False), p, device=0)
             row = next(row for row in blocking["rows"] if row["category"] == OFFLOAD)
-            self.assertEqual(row["bytes"], 4096)
+            self.assertEqual(row["bytes"], 4 * 1024**2)
             self.assertGreater(row["host_copy_wait_ms"], 0)
 
             profile_path, report_path = Path(d) / "profile.json", Path(d) / "report.json"
