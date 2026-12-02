@@ -14,7 +14,8 @@ inline constexpr int kCalibrationSamples = 7;
 inline constexpr int kCalibrationWidth = 4096;
 inline constexpr int kCrossoverRows[] = {2, 4, 8, 12, 16};
 inline constexpr std::string_view kCudaGemvLayoutProbe = "gemv_layout_cold";
-inline constexpr std::string_view kMmqImplementation = "fusionrt.codec-mmq-int8.v1";
+inline constexpr std::string_view kLegacyMmqImplementation = "fusionrt.codec-mmq-int8.v1";
+inline constexpr std::string_view kMmqImplementation = "fusionrt.codec-mmq-int8.v2";
 
 inline bool positive_finite(double value) {
     return std::isfinite(value) && value > 0.0;
@@ -85,7 +86,7 @@ inline bool is_mmq_key(std::string_view name) {
     return name == "candidate_id" || name == "stable_candidate_id" || name == "candidate_key";
 }
 
-// Numeric IDs of the FusionRT codec-mmq-int8.v1 tuned candidate table.
+// v2 keeps the original IDs and adds the expanded tile. Stable IDs identify exported candidates.
 inline constexpr std::string_view kMmqCandidateKeys[] = {
     "m16n32k256-w1x1-s2",       "m32n32k256-w2x1-s2",      "m32n64k128-w2x2-s2",
     "m64n32k128-w4x1-s2",       "m64n64k128-w2x2-s2",      "m64n64k256-w2x2-s2",
@@ -93,24 +94,35 @@ inline constexpr std::string_view kMmqCandidateKeys[] = {
     "m128n96k128-w4x2-s2",      "m128n128k128-w4x2-s2",    "m128n96k128-w4x3-s2",
     "m128n128k128-w4x4-s2",     "m64n128k128-w4x2-s1",     "m128n64k128-w4x2-s1",
     "m128n96k128-w4x2-s1",      "m128n128k128-w8x2-s1",    "m128n128k128-w4x2-s1",
+    "m128n128k128-w4x4-s1-expanded",
 };
 
-inline bool normalize_mmq_measurement(MmqMeasurement& sample) {
-    constexpr std::string_view formats[] = {"Q4_A", "Q4_K", "Q4_KA", "Q5_K", "Q6_K", "Q6_A", "Q8_A"};
+inline constexpr size_t mmq_candidate_count(std::string_view implementation) {
+    if (implementation == kLegacyMmqImplementation) return 18;
+    if (implementation == kMmqImplementation) return std::size(kMmqCandidateKeys);
+    return 0;
+}
+
+inline bool normalize_mmq_measurement(MmqMeasurement& sample, std::string_view implementation) {
+    const auto count = mmq_candidate_count(implementation);
+    if (!count) return false;
+    const auto candidate_end = std::begin(kMmqCandidateKeys) + count;
+    constexpr std::string_view formats[] = {"Q4_A", "Q4_K", "Q4_KA", "Q5_K", "Q5_KA", "Q6_K", "Q6_A", "Q8_A"};
     for (auto& c : sample.dtype) {
         if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     }
     if (std::find(std::begin(formats), std::end(formats), sample.dtype) == std::end(formats) ||
+        (implementation == kLegacyMmqImplementation && sample.dtype == "Q5_KA") ||
         sample.m <= 0 || sample.n <= 0 || sample.k <= 0 || sample.k % 256 ||
         sample.shared_bytes <= 0 || !positive_finite(sample.median_us)) return false;
     if (!sample.stable_candidate_id.empty()) {
-        const auto key = std::find(std::begin(kMmqCandidateKeys), std::end(kMmqCandidateKeys), sample.stable_candidate_id);
-        if (key == std::end(kMmqCandidateKeys)) return false;
+        const auto key = std::find(std::begin(kMmqCandidateKeys), candidate_end, sample.stable_candidate_id);
+        if (key == candidate_end) return false;
         const auto id = static_cast<int>(key - std::begin(kMmqCandidateKeys));
         if (sample.candidate_id != -1 && sample.candidate_id != id) return false;
         sample.candidate_id = id;
     }
-    if (sample.candidate_id < 0 || static_cast<size_t>(sample.candidate_id) >= std::size(kMmqCandidateKeys)) return false;
+    if (sample.candidate_id < 0 || static_cast<size_t>(sample.candidate_id) >= count) return false;
     sample.stable_candidate_id = kMmqCandidateKeys[sample.candidate_id];
     return true;
 }

@@ -12,7 +12,7 @@ import tempfile
 from time import perf_counter
 from uuid import UUID
 
-from ._dit_trace import ATTENTION, ELEMENTWISE, LINEAR, OFFLOAD, OTHER, observations, union_us
+from ._dit_trace import ATTENTION, ELEMENTWISE, LINEAR, OFFLOAD, OTHER, STEP_SCOPE, observations, union_us
 
 CATEGORIES = (LINEAR, ATTENTION, OFFLOAD, ELEMENTWISE, OTHER)
 
@@ -23,7 +23,7 @@ def _positive(value):
 
 def _uuid(value):
     try:
-        return str(UUID(str(value).removeprefix("GPU-")))
+        return str(UUID(str(value).lower().removeprefix("gpu-")))
     except ValueError:
         return None
 
@@ -104,9 +104,12 @@ def _summarize(category, ops, ceilings, wall_ms):
     }
 
 
-def _report(events, device, ceilings, wall_ms, stream_ms):
-    ops = observations(events, device)
+def _report(events, device, ceilings, wall_ms, stream_ms, *, scope=None):
+    capture = observations(events, device, scope=scope)
+    ops = capture.operators
     if not ops:
+        if capture.unattributed:
+            raise RuntimeError("no CUDA activity could be attributed to the step scope on the selected device")
         raise RuntimeError("no CUDA activity recorded on the selected device; run a CUDA step with a CUPTI-enabled PyTorch build")
     active_ms = union_us(interval for op in ops for interval in op.gpu) / 1000
     rows = [_summarize(cat, [op for op in ops if op.category == cat], ceilings, wall_ms) for cat in CATEGORIES]
@@ -117,6 +120,8 @@ def _report(events, device, ceilings, wall_ms, stream_ms):
             "method": "Kineto/CUPTI CUDA activity events (category interval unions across streams)",
             "profiled_wall_ms": wall_ms, "current_stream_cuda_event_span_ms": stream_ms,
             "gpu_active_ms": active_ms,
+            "unattributed_gpu_active_ms": union_us(capture.unattributed) / 1000,
+            "unattributed_gpu_activity_count": len(capture.unattributed),
             "category_overlap_ms": max(0.0, sum(r["gpu_active_ms"] for r in rows) - active_ms),
             "wall_minus_gpu_active_ms": max(0.0, wall_ms - active_ms),
         },
@@ -164,7 +169,7 @@ def measure_step(step, profile, *, device=None, trace_path=None):
                                     acc_events=True) as profiler:
             t0 = perf_counter()
             start.record(stream)
-            with torch.profiler.record_function("inferpeak::denoising_step"):
+            with torch.profiler.record_function(STEP_SCOPE):
                 output = step()
             stop.record(stream)
             # Wait for side streams too. This wait is not charged to H2D.
@@ -176,7 +181,7 @@ def measure_step(step, profile, *, device=None, trace_path=None):
         open_trace = gzip_open if path.suffix == ".gz" else open
         with open_trace(path, "rt", encoding="utf-8") as trace:
             events = json.load(trace)["traceEvents"]
-    report = _report(events, index, ceilings, wall_ms, stream_ms)
+    report = _report(events, index, ceilings, wall_ms, stream_ms, scope=STEP_SCOPE)
     report["device"] = {"ordinal": index, "name": props.name, "compute_capability": f"sm_{props.major}{props.minor}"}
     report["pytorch_version"] = torch.__version__
     return output, report
@@ -202,6 +207,9 @@ def format_table(report):
     copy = next(r for r in report["rows"] if r["category"] == OFFLOAD)
     if copy["count"]:
         lines.append(f'H2D host API {copy["host_copy_api_ms"]:.2f} ms + explicit copy wait {copy["host_copy_wait_ms"]:.2f} ms (not additive to GPU time)')
+    if timing.get("unattributed_gpu_activity_count", 0):
+        lines.append(f"Unattributed CUDA activity excluded: {timing['unattributed_gpu_active_ms']:.3f} ms "
+                     f"({timing['unattributed_gpu_activity_count']} events).")
     lines.append("*Logical tensor IO vs DRAM ceiling, except H2D (DMA payload vs PCIe ceiling).")
     return "\n".join(lines)
 

@@ -668,7 +668,7 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
     const auto* version = root.get("mmq_implementation");
     const auto* measurements = root.get("mmq_measurements");
     if (version || measurements) {
-        if (!version || version->str() != kMmqImplementation || p.backend != BackendKind::Cuda || p.device_uuid.empty()) {
+        if (!version || !mmq_candidate_count(version->str()) || p.backend != BackendKind::Cuda || p.device_uuid.empty()) {
             err = "MMQ measurements require a CUDA UUID and a supported mmq_implementation";
             return false;
         }
@@ -676,6 +676,7 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
             err = "invalid or missing device profile field mmq_measurements";
             return false;
         }
+        p.mmq_implementation = version->str();
         for (const auto& row : std::get<JsonArray>(measurements->data)) {
             MmqMeasurement sample{};
             if (!read_field(row, "dtype", sample.dtype) || !read_field(row, "m", sample.m) ||
@@ -691,13 +692,14 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
                         sample.stable_candidate_id = value->str();
                         continue;
                     }
-                } else if (std::string_view(key) == "candidate_id" && value->integer(sample.candidate_id)) {
+                } else if (std::string_view(key) == "candidate_id" && value->integer(sample.candidate_id) &&
+                           sample.candidate_id >= 0) {
                     continue;
                 }
                 err = std::string("invalid device profile field ") + key;
                 return false;
             }
-            if (!normalize_mmq_measurement(sample)) {
+            if (!normalize_mmq_measurement(sample, p.mmq_implementation)) {
                 err = "invalid MMQ measurement";
                 return false;
             }

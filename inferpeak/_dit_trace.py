@@ -11,6 +11,8 @@ LINEAR = "Linear GEMM"
 OFFLOAD = "Host-to-Device Offload"
 ELEMENTWISE = "Norm/RoPE/Elementwise"
 OTHER = "Other CUDA"
+STEP_SCOPE = "inferpeak::denoising_step"
+NATIVE_CATEGORIES = {"fusionrt::linear": LINEAR, "fusionrt::attention": ATTENTION}
 
 # Only claim FLOPs for schemas with known operand layout. Unknown custom
 # operators can still contribute time through their scope or kernel symbol.
@@ -174,11 +176,17 @@ class Observation:
     host_copy_wait_us: float = 0.0
 
 
-def observations(events, device):
-    """Assign each activity once; copies override operator ancestry."""
+@dataclass
+class TraceObservations:
+    operators: list
+    unattributed: list
+
+
+def observations(events, device, *, scope=None):
+    """Assign activities by CPU launch ancestry, including work on side streams."""
     spans = defaultdict(list)
     correlations, externals, parents = {}, {}, {}
-    gpu, runtime = [], []
+    gpu, runtime, roots = [], [], set()
     for i, event in enumerate(events):
         if event.get("ph") != "X" or event.get("dur", 0) <= 0:
             continue
@@ -189,6 +197,8 @@ def observations(events, device):
                 gpu.append((i, event))
         elif cat in {"cuda_runtime", "cuda_driver", "cpu_op", "user_annotation"}:
             spans[event["pid"], event["tid"]].append((i, event))
+            if cat == "user_annotation" and event.get("name") == scope:
+                roots.add(i)
             if cat in {"cuda_runtime", "cuda_driver"}:
                 runtime.append((i, event))
                 if args.get("correlation"):
@@ -215,13 +225,24 @@ def observations(events, device):
     def parent(i, args):
         return externals.get(args.get("External id"), parents.get(i))
 
-    groups, copies = {}, defaultdict(list)
+    if scope is not None and len(roots) != 1:
+        raise RuntimeError(f"expected one {scope} profiler scope, found {len(roots)}")
+    groups, copies, unattributed = {}, defaultdict(list), []
     for i, event in gpu:
         args, name = event.get("args", {}), event["name"]
         launch = correlations.get(args.get("correlation"))
         owner = parent(i, args)
-        if launch is not None:
-            owner = parent(launch, events[launch].get("args", {})) if owner is None else owner
+        launch_owner = parent(launch, events[launch].get("args", {})) if launch is not None else None
+        if scope is not None:
+            # Execution timestamps can outlive the host scope or overlap other
+            # work. Only a correlated launch or CPU op establishes ownership.
+            if roots.isdisjoint(ancestry(owner)):
+                owner = launch_owner
+                if roots.isdisjoint(ancestry(owner)):
+                    unattributed.append((event["ts"], event["ts"] + event["dur"]))
+                    continue
+        elif owner is None:
+            owner = launch_owner
         if event["cat"] == "gpu_memcpy" and H2D.search(name):
             size = args.get("bytes")
             obs = Observation(OFFLOAD, name, Work(logical_bytes=size if isinstance(size, int) and size >= 0 else None))
@@ -229,9 +250,13 @@ def observations(events, device):
             if owner is not None or launch is not None:
                 copies[owner, launch if owner is None else None].append((launch, obs))
         else:
-            semantic = []
+            semantic, native = [], None
             for p in ancestry(owner):
-                category, op = _operator(events[p]["name"])
+                name_at_scope = events[p]["name"]
+                if name_at_scope in NATIVE_CATEGORIES:
+                    native = NATIVE_CATEGORIES[name_at_scope], p, None
+                    break
+                category, op = _operator(name_at_scope)
                 if category:
                     semantic.append((category, p, op))
             # Attribute an entire SDPA (including nested math fallback) once.
@@ -240,6 +265,8 @@ def observations(events, device):
             known = [row for row in attention if row[2] is not None]
             if event["cat"] == "gpu_memcpy" and "dtoh" in name.lower():
                 category, p, op = OTHER, i, None
+            elif native:
+                category, p, op = native
             elif attention:
                 category, p, op = (known or attention)[-1]
             elif event["cat"] == "kernel" and ATTENTION_NAME.search(name):
@@ -275,4 +302,4 @@ def observations(events, device):
                 launches[idx].host_copy_api_us += api["dur"]
             elif owner is not None and ("StreamSynchronize" in api["name"] or "EventSynchronize" in api["name"]):
                 items[-1][1].host_copy_wait_us += api["dur"]
-    return list(groups.values())
+    return TraceObservations(list(groups.values()), unattributed)

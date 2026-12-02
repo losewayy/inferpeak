@@ -286,6 +286,7 @@ struct DeviceProfile {
     int preferred_vk_gemv_rows = 0;
     bool vk_supports_int_dot = false;
     bool calibrated = false;
+    std::string mmq_implementation;
     std::vector<MmqMeasurement> mmq_measurements;
     double host_ram_mb = 0.0; // MiB, like HostInfo::ram_mb
     double cpu_ddr_bw_gbps = 0.0;

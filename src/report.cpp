@@ -140,7 +140,7 @@ std::optional<MmqMeasurement> mmq_measurement(const BenchmarkEntry& e) {
     const auto path = tags.find("compute_path");
     const auto implementation = tags.find("implementation");
     if (path == tags.end() || path->second != "mma.sync.int8" ||
-        implementation == tags.end() || implementation->second != kMmqImplementation) return std::nullopt;
+        implementation == tags.end()) return std::nullopt;
 
     const int resident = shape_int(e, "l2_resident", 0);
     if (resident != 0 && resident != 1) return std::nullopt;
@@ -156,7 +156,7 @@ std::optional<MmqMeasurement> mmq_measurement(const BenchmarkEntry& e) {
     MmqMeasurement sample{e.dtype, shape_int(e, "M"), shape_int(e, "N"), shape_int(e, "K"),
                           numeric_id, shape_int(e, "shared_bytes"), resident == 1, *median_us(*e.timing),
                           std::move(key)};
-    if (!normalize_mmq_measurement(sample)) return std::nullopt;
+    if (!normalize_mmq_measurement(sample, implementation->second)) return std::nullopt;
     return sample;
 }
 
@@ -415,7 +415,12 @@ static DeviceProfile reduce_device_profile(const RunReport& report, const Device
             }
         }
         if (cuda && !device.device_uuid.empty()) {
-            if (auto sample = mmq_measurement(e)) profile.mmq_measurements.push_back(std::move(*sample));
+            if (auto sample = mmq_measurement(e)) {
+                const auto& implementation = e.metrics.extra_strings.at("implementation");
+                if (profile.mmq_implementation.empty() || implementation == kMmqImplementation)
+                    profile.mmq_implementation = implementation;
+                profile.mmq_measurements.push_back(std::move(*sample));
+            }
         }
         if (e.suite != "calibration" || device.backend == BackendKind::Cuda) continue;
         const auto probe = e.metrics.extra_strings.find("probe");
@@ -559,11 +564,11 @@ std::string render_device_profile_v1_json(const DeviceProfile& p) {
     out << ",\n  \"measured_vram_copy_bw_gbps\": " << p.measured_vram_copy_bw_gbps;
     std::vector<MmqMeasurement> measurements;
     for (auto sample : p.mmq_measurements) {
-        if (normalize_mmq_measurement(sample)) measurements.push_back(std::move(sample));
+        if (normalize_mmq_measurement(sample, p.mmq_implementation)) measurements.push_back(std::move(sample));
     }
     remove_conflicting_mmq_measurements(measurements);
     if (!measurements.empty() && p.backend == BackendKind::Cuda && !p.device_uuid.empty()) {
-        out << ",\n  \"mmq_implementation\": \"" << kMmqImplementation << "\",\n  \"mmq_measurements\": [";
+        out << ",\n  \"mmq_implementation\": \"" << p.mmq_implementation << "\",\n  \"mmq_measurements\": [";
         for (size_t i = 0; i < measurements.size(); ++i) {
             const auto& sample = measurements[i];
             if (i) out << ',';
@@ -909,6 +914,7 @@ std::string render_bench_report_v1_json(const RunReport& report) {
     };
     const auto resolved = report.device_profiles.empty() ? collect_profiles(report) : std::vector<DeviceProfile>{};
     const auto& profiles = report.device_profiles.empty() ? resolved : report.device_profiles;
+    oss << "  \"roofline_summary_version\": 1,\n";
     oss << "  \"roofline_by_device\": [";
     for (size_t i = 0; i < report.devices.size(); ++i) {
         if (i) oss << ',';

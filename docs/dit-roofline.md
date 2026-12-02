@@ -48,6 +48,8 @@ profiled_model = with_comfyui_roofline(
 
 The adapter clones the patcher and captures exactly one zero-based `PREDICT_NOISE` invocation (including its conditioning batches/CFG). An evaluation is not necessarily a whole solver step: some solvers call the denoiser more than once per step. The wrapper is one-shot for the returned clone and does not replay the sample. It does not include model loading, offloads launched before the chosen evaluation, or VAE decode.
 
+CUDA activity is included when the trace links it to a launch or operator inside the measured invocation. Work on side streams can finish after the invocation returns. The report gives an event count and interval union for activity on the selected device that could not be linked to the invocation. Opaque FusionRT scopes labeled `fusionrt::linear` and `fusionrt::attention` contribute category time without an assumed FLOP or byte count.
+
 ## Read the report
 
 - **GPU ms** is the union of CUDA kernel/copy activity intervals for the category, across streams. The total CUDA-active time is a union too. Category times and their percentages of profiled wall time can overlap; use `category_overlap_ms` and `wall_minus_gpu_active_ms` to see overlap and unaccounted wall time. The separate CUDA-event span is on the calling stream and is not the sum of work on all streams.

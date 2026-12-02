@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from inferpeak._dit_trace import ATTENTION, ELEMENTWISE, LINEAR, OFFLOAD, OTHER, _work, observations, union_us
+from inferpeak._dit_trace import ATTENTION, ELEMENTWISE, LINEAR, OFFLOAD, OTHER, STEP_SCOPE, _work, observations, union_us
 from inferpeak.dit import _read_profile, _report, format_table, main, measure_step, with_comfyui_roofline
 
 UUID = "642a12f0-7489-5a54-8c25-981b25104432"
@@ -96,15 +97,49 @@ class TraceTests(unittest.TestCase):
             event("kernel", "gemm", 120, 20, device=0, **{"External id": 8}),
             event("kernel", "gemm epilogue", 125, 10, device=0, **{"External id": 8}),
         ]
-        [op] = observations(events, 0)
+        [op] = observations(events, 0).operators
         self.assertEqual(op.work.precision, "fp16")
         self.assertEqual(op.work.flops, 2 * 128 * 64 * 32)
         self.assertAlmostEqual(union_us(op.gpu), 20)
+
+    def test_only_correlated_step_work_is_attributed_even_across_cuda_streams(self):
+        events = [
+            event("user_annotation", STEP_SCOPE, 10, 60),
+            event("user_annotation", "fusionrt::linear", 15, 10),
+            event("cpu_op", "aten::copy_", 16, 8, **{"External id": 42}),
+            event("cuda_runtime", "cudaLaunchKernel", 17, 1, correlation=10),
+            event("kernel", "opaque_quant_kernel", 90, 30, tid=11, device=0, correlation=10),
+            event("kernel", "opaque_epilogue", 120, 10, tid=11, device=0, **{"External id": 42}),
+            event("user_annotation", "fusionrt::attention", 26, 8),
+            event("cuda_runtime", "cudaLaunchKernel", 27, 1, correlation=11),
+            event("kernel", "opaque_attn_kernel", 130, 20, tid=11, device=0, correlation=11),
+            event("cuda_runtime", "cudaMemcpyAsync", 45, 1, correlation=12),
+            event("gpu_memcpy", "Memcpy HtoD", 95, 10, tid=12, device=0, correlation=12, bytes=512),
+            event("cuda_runtime", "cudaLaunchKernel", 20, 1, tid=5, correlation=13),
+            event("kernel", "outside_launch", 30, 150, tid=13, device=0, correlation=13),
+            event("kernel", "missing_correlation", 170, 80, tid=14, device=0),
+            event("kernel", "other_gpu", 80, 100, device=1, correlation=10),
+        ]
+        report = _report(list(reversed(events)), 0, ceiling(), 0.3, 0.14, scope=STEP_SCOPE)
+        self.assertEqual(report["largest_cuda_category"], LINEAR)
+        rows = {row["category"]: row for row in report["rows"]}
+        self.assertAlmostEqual(rows[LINEAR]["gpu_active_ms"], 0.04)
+        self.assertIsNone(rows[LINEAR]["flops"])
+        self.assertEqual(rows[ATTENTION]["count"], 1)
+        self.assertEqual(rows[OFFLOAD]["bytes"], 512)
+        self.assertEqual(rows[OTHER]["count"], 0)
+        self.assertAlmostEqual(report["timing"]["gpu_active_ms"], 0.06)
+        self.assertAlmostEqual(report["timing"]["unattributed_gpu_active_ms"], 0.22)
+        self.assertEqual(report["timing"]["unattributed_gpu_activity_count"], 2)
+        self.assertIn("Unattributed CUDA activity excluded", format_table(report | {"device": {"name": "Test GPU"}}))
+        with self.assertRaisesRegex(RuntimeError, "could be attributed"):
+            _report([events[0], events[-2]], 0, ceiling(), 0.3, 0.14, scope=STEP_SCOPE)
 
     def test_profile_schema_uuid_missing_metrics_and_json(self):
         p = profile()
         p.update(measured_fp4_tc_tflops=-3, measured_fp8_tc_tflops=float("nan"), measured_hbm_bw_gbps=0)
         values = _read_profile(p, SimpleNamespace(uuid=UUID))
+        self.assertEqual(_read_profile(p, SimpleNamespace(uuid=f"gpu-{UUID.upper()}")), values)
         self.assertIsNone(values["tensor_core_tflops"]["fp4"])
         self.assertIsNone(values["tensor_core_tflops"]["fp8"])
         self.assertIsNone(values["hbm_gbps"])
@@ -159,6 +194,34 @@ def make_step():
 
 
 class CudaTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("INFERPEAK_TEST_FUSIONRT_BRIDGE") == "1", "requires the built ComfyUI bridge")
+    def test_fusionrt_native_scopes(self):
+        import torch
+
+        from fusionrt_comfy import ops_bridge
+
+        self.assertTrue(ops_bridge.is_available(), ops_bridge.load_error())
+        dev = torch.cuda.get_device_properties(0)
+        with torch.cuda.device(0), torch.inference_mode():
+            dtype = torch.bfloat16
+            k = 512
+            x = torch.ones((17, k), dtype=dtype, device="cuda")
+            w = torch.zeros((64, ops_bridge.row_bytes_for("Q6_K", k)), dtype=torch.uint8, device="cuda")
+            q = torch.ones((1, 2, 73, 64), dtype=dtype, device="cuda")
+
+            def step():
+                return (ops_bridge.quantized_linear(x, w, None, 64, "Q6_K"),
+                        ops_bridge.attention_noncausal(q, q, q))
+
+            step()
+            (_, attention), report = measure_step(step, profile(str(dev.uuid)), device=0)
+            self.assertIsNotNone(attention)
+            rows = {row["category"]: row for row in report["rows"]}
+            for category, name in ((LINEAR, "fusionrt::linear"), (ATTENTION, "fusionrt::attention")):
+                native = next((op for op in rows[category]["operators"] if op["name"] == name), None)
+                self.assertIsNotNone(native, report)
+                self.assertGreater(native["gpu_active_ms"], 0)
+
     def test_runtime_and_cli(self):
         try:
             import torch

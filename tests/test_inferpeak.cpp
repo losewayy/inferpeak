@@ -866,7 +866,7 @@ void test_device_bound_mmq_import() {
     sample.shape = {{"M", 128}, {"N", 4096}, {"K", 4096}, {"candidate_id", 0},
                     {"shared_bytes", 67584}, {"l2_resident", 0}};
     sample.metrics.extra_strings = {{"compute_path", "mma.sync.int8"},
-                                    {"implementation", std::string(kMmqImplementation)},
+                                    {"implementation", std::string(kLegacyMmqImplementation)},
                                     {"stable_candidate_id", "m16n32k256-w1x1-s2"}};
     sample.timing = compute_timing_stats({450.0}, "us");
 
@@ -938,6 +938,7 @@ void test_device_bound_mmq_import() {
     CHECK(profile.mmq_measurements.front().stable_candidate_id == "m16n32k256-w1x1-s2");
     CHECK(profile.mmq_measurements.front().dtype == "Q4_KA");
     CHECK(profile.mmq_measurements.front().median_us == 450.0);
+    CHECK(profile.mmq_implementation == kLegacyMmqImplementation);
     auto diff = compute_report_diff(loaded, run);
     CHECK(diff.neutral_count == 1 && diff.geomean_speedup == 1.0);
 
@@ -977,6 +978,25 @@ void test_device_bound_mmq_import() {
     legacy = json;
     legacy.replace(candidate, std::string_view(R"("candidate_id": 0)").size(), R"("candidate_id": 1)");
     check_profile(legacy, false);
+
+    auto expanded = loaded;
+    auto& new_row = expanded.benchmarks.front();
+    new_row.shape["candidate_id"] = 18;
+    new_row.dtype = "q5_ka";
+    new_row.metrics.extra_strings["stable_candidate_id"] = "m128n128k128-w4x4-s1-expanded";
+    CHECK(!import_mmq_measurements(run, *selected, expanded));
+    new_row.metrics.extra_strings["implementation"] = kMmqImplementation;
+    CHECK(load_bench_report_v1_json(render_bench_report_v1_json(expanded), expanded, error));
+    CHECK(import_mmq_measurements(run, *selected, expanded));
+    const auto current = make_device_profile(run, *selected);
+    CHECK(current.mmq_implementation == kMmqImplementation);
+    CHECK(current.mmq_measurements.size() == 2 && current.mmq_measurements.back().candidate_id == 18);
+    CHECK(current.mmq_measurements.back().dtype == "Q5_KA");
+    const auto current_json = render_device_profile_v1_json(current);
+    CHECK(render_device_profile_v1_json(check_profile(current_json, true)) == current_json);
+    auto bad_version = current_json;
+    bad_version.replace(bad_version.find(kMmqImplementation), kMmqImplementation.size(), kLegacyMmqImplementation);
+    check_profile(bad_version, false);
 }
 
 struct GgufFixture {
