@@ -48,7 +48,7 @@ profiled_model = with_comfyui_roofline(
 
 The adapter clones the patcher and captures exactly one zero-based `PREDICT_NOISE` invocation (including its conditioning batches/CFG). An evaluation is not necessarily a whole solver step: some solvers call the denoiser more than once per step. The wrapper is one-shot for the returned clone and does not replay the sample. It does not include model loading, offloads launched before the chosen evaluation, or VAE decode.
 
-CUDA activity is included when the trace links it to a launch or operator inside the measured invocation. Work on side streams can finish after the invocation returns. The report gives an event count and interval union for activity on the selected device that could not be linked to the invocation. Opaque FusionRT scopes labeled `fusionrt::linear` and `fusionrt::attention` contribute category time without an assumed FLOP or byte count.
+CUDA activity is included when the trace links it to a launch or operator inside the measured invocation. Work on side streams can finish after the invocation returns. The report gives an event count and interval union for activity on the selected device that could not be linked to the invocation. Opaque FusionRT scopes labeled `fusionrt::linear`, `fusionrt::attention`, and `fusionrt::attention_int8_qk_fp8_pv` contribute category time without an assumed FLOP or byte count. The mixed attention scope includes its input packing and reductions.
 
 ## Read the report
 

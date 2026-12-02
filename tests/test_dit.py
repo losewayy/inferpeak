@@ -127,9 +127,11 @@ class TraceTests(unittest.TestCase):
             event("cuda_runtime", "cudaLaunchKernel", 17, 1, correlation=10),
             event("kernel", "opaque_quant_kernel", 90, 30, tid=11, device=0, correlation=10),
             event("kernel", "opaque_epilogue", 120, 10, tid=11, device=0, **{"External id": 42}),
-            event("user_annotation", "fusionrt::attention", 26, 8),
+            event("user_annotation", "fusionrt::attention_int8_qk_fp8_pv", 26, 8),
             event("cuda_runtime", "cudaLaunchKernel", 27, 1, correlation=11),
             event("kernel", "opaque_attn_kernel", 130, 20, tid=11, device=0, correlation=11),
+            event("cuda_runtime", "cudaLaunchKernel", 29, 1, correlation=14),
+            event("kernel", "value_peak", 123, 7, tid=11, device=0, correlation=14),
             event("cuda_runtime", "cudaMemcpyAsync", 45, 1, correlation=12),
             event("gpu_memcpy", "Memcpy HtoD", 95, 10, tid=12, device=0, correlation=12, bytes=512),
             event("cuda_runtime", "cudaLaunchKernel", 20, 1, tid=5, correlation=13),
@@ -143,6 +145,8 @@ class TraceTests(unittest.TestCase):
         self.assertAlmostEqual(rows[LINEAR]["gpu_active_ms"], 0.04)
         self.assertIsNone(rows[LINEAR]["flops"])
         self.assertEqual(rows[ATTENTION]["count"], 1)
+        self.assertEqual(rows[ATTENTION]["operators"][0]["name"], "fusionrt::attention_int8_qk_fp8_pv")
+        self.assertAlmostEqual(rows[ATTENTION]["gpu_active_ms"], 0.027)
         self.assertEqual(rows[OFFLOAD]["bytes"], 512)
         self.assertEqual(rows[OTHER]["count"], 0)
         self.assertAlmostEqual(report["timing"]["gpu_active_ms"], 0.06)
@@ -225,16 +229,22 @@ class CudaTests(unittest.TestCase):
             x = torch.ones((17, k), dtype=dtype, device="cuda")
             w = torch.zeros((64, ops_bridge.row_bytes_for("Q6_K", k)), dtype=torch.uint8, device="cuda")
             q = torch.ones((1, 2, 73, 64), dtype=dtype, device="cuda")
+            fp8_pv = ops_bridge.attention_capabilities(q.device) & ops_bridge.ATTENTION_FP8_PV
 
             def step():
                 return (ops_bridge.quantized_linear(x, w, None, 64, "Q6_K"),
-                        ops_bridge.attention_noncausal(q, q, q))
+                        ops_bridge.attention_noncausal(q, q, q),
+                        ops_bridge.attention_noncausal_fp8_pv(q, q, q) if fp8_pv else None)
 
             step()
-            (_, attention), report = measure_step(step, profile(str(dev.uuid)), device=0)
+            (_, attention, mixed), report = measure_step(step, profile(str(dev.uuid)), device=0)
             self.assertIsNotNone(attention)
             rows = {row["category"]: row for row in report["rows"]}
-            for category, name in ((LINEAR, "fusionrt::linear"), (ATTENTION, "fusionrt::attention")):
+            scopes = [(LINEAR, "fusionrt::linear"), (ATTENTION, "fusionrt::attention")]
+            if fp8_pv:
+                self.assertIsNotNone(mixed)
+                scopes.append((ATTENTION, "fusionrt::attention_int8_qk_fp8_pv"))
+            for category, name in scopes:
                 native = next((op for op in rows[category]["operators"] if op["name"] == name), None)
                 self.assertIsNotNone(native, report)
                 self.assertGreater(native["gpu_active_ms"], 0)

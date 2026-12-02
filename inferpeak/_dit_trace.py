@@ -12,7 +12,11 @@ OFFLOAD = "Host-to-Device Offload"
 ELEMENTWISE = "Norm/RoPE/Elementwise"
 OTHER = "Other CUDA"
 STEP_SCOPE = "inferpeak::denoising_step"
-NATIVE_CATEGORIES = {"fusionrt::linear": LINEAR, "fusionrt::attention": ATTENTION}
+NATIVE_CATEGORIES = {
+    "fusionrt::linear": LINEAR,
+    "fusionrt::attention": ATTENTION,
+    "fusionrt::attention_int8_qk_fp8_pv": ATTENTION,
+}
 
 # Only claim FLOPs for schemas with known operand layout. Unknown custom
 # operators can still contribute time through their scope or kernel symbol.
