@@ -16,6 +16,7 @@ This is an early personal research tool used to collect `device_profile.json` ca
 
 - **Hardware probes**: Memory transfer (H2D/D2H/D2D), L2 transition probing, kernel launch overhead, and measured GEMM/GEMV throughput (`FP16`, `INT8`, `DP4A`, `Q4`/`Q8` cold bandwidth, optional fusionrt MMQ calibration via `--mmq-measurements`).
 - **Profile export**: Writes `inferpeak.json`, standalone HTML reports, and UUID-bound `device_profile.json`.
+- **Diffusion step roofline**: Profiles a single PyTorch/ComfyUI denoiser evaluation against measured CUDA ceilings. See [Diffusion step profiling](docs/dit-roofline.md).
 - **GGUF estimation**: Single-session memory, bandwidth, and compute bound estimation (`inferpeak estimate --gguf <path>`), including KV pages, GDN states, and hybrid CPU/GPU MoE transfer overhead.
 
 ## Build and run

@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <string>
 #include <type_traits>
@@ -567,8 +568,8 @@ struct CudaBuffer {
 
     cudaError_t try_allocate(size_t bytes) { return cudaMalloc(&data, bytes); }
     bool allocate(size_t bytes) { return try_allocate(bytes) == cudaSuccess; }
-    bool fill(size_t bytes, cudaStream_t stream) {
-        return allocate(bytes) && cudaMemsetAsync(data, 1, bytes, stream) == cudaSuccess;
+    bool fill(size_t bytes, cudaStream_t stream, int pattern = 1) {
+        return allocate(bytes) && cudaMemsetAsync(data, pattern, bytes, stream) == cudaSuccess;
     }
 };
 
@@ -598,13 +599,27 @@ public:
 
     cublasStatus_t prepare(int m, int n, int k, cudaDataType_t input, cudaDataType_t output,
                            cublasComputeType_t compute, cudaDataType_t scale, size_t workspace_bytes,
-                           uint64_t required = 0) {
+                           uint64_t required = 0, const void* scale_a = nullptr, const void* scale_b = nullptr,
+                           bool collect_candidates = false) {
         if (!lt.ok) return lt.init_status;
         integer = scale == CUDA_R_32I;
         const cublasOperation_t transpose = CUBLAS_OP_T;
         // W[N,K] and X[M,K] are row-major. Compute Y^T = W * X^T with TN operands.
         cublasStatus_t status = lt.matmul_desc_create(&op, compute, scale);
-        if (status == CUBLAS_STATUS_SUCCESS) status = lt.matmul_desc_set(op, CUBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose));
+        const auto set = [&](cublasLtMatmulDescAttributes_t key, const auto& value) {
+            if (status == CUBLAS_STATUS_SUCCESS) status = lt.matmul_desc_set(op, key, &value, sizeof(value));
+        };
+        set(CUBLASLT_MATMUL_DESC_TRANSA, transpose);
+        if (scale_a && scale_b) {
+            set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, scale_a);
+            set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, scale_b);
+#if CUDART_VERSION >= 12080
+            if (input == CUDA_R_4F_E2M1) {
+                set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+                set(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+            }
+#endif
+        }
         if (status == CUBLAS_STATUS_SUCCESS) status = lt.layout_create(&a, input, k, n, k);
         if (status == CUBLAS_STATUS_SUCCESS) status = lt.layout_create(&b, input, k, m, k);
         if (status == CUBLAS_STATUS_SUCCESS) status = lt.layout_create(&c, output, n, m, n);
@@ -633,23 +648,31 @@ public:
                 continue;
             }
             if (required && !(flags & required)) continue;
-            algo = results[i].algo;
-            workspace_size = results[i].workspaceSize;
-            numerical_flags = flags;
-            return CUBLAS_STATUS_SUCCESS;
+            Candidate candidate{results[i].algo, results[i].workspaceSize, flags};
+            if (candidates.empty()) select(candidate);
+            if (!collect_candidates) return CUBLAS_STATUS_SUCCESS;
+            candidates.push_back(candidate);
         }
-        return unavailable;
+        return candidates.empty() ? unavailable : CUBLAS_STATUS_SUCCESS;
     }
 
-    bool uses_tensor_cores(uint64_t flags) const { return (numerical_flags & flags) != 0; }
+    struct Candidate {
+        cublasLtMatmulAlgo_t algo;
+        size_t workspace_size;
+        uint64_t numerical_flags;
+    };
+
+    void select(const Candidate& candidate) { selected = candidate; }
+    const std::vector<Candidate>& alternatives() const { return candidates; }
+    bool uses_tensor_cores(uint64_t flags) const { return (selected.numerical_flags & flags) != 0; }
 
     bool run(const void* w, const void* x, void* y, void* workspace, cudaStream_t stream) const {
         const float one_f = 1.0f, zero_f = 0.0f;
         const int32_t one_i = 1, zero_i = 0;
         const void* alpha = integer ? static_cast<const void*>(&one_i) : &one_f;
         const void* beta = integer ? static_cast<const void*>(&zero_i) : &zero_f;
-        return lt.matmul(lt.handle, op, alpha, w, a, x, b, beta, y, c, y, c, &algo,
-                         workspace, workspace_size, stream) == CUBLAS_STATUS_SUCCESS;
+        return lt.matmul(lt.handle, op, alpha, w, a, x, b, beta, y, c, y, c, &selected.algo,
+                         workspace, selected.workspace_size, stream) == CUBLAS_STATUS_SUCCESS;
     }
 
 private:
@@ -657,9 +680,8 @@ private:
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
-    cublasLtMatmulAlgo_t algo{};
-    size_t workspace_size = 0;
-    uint64_t numerical_flags = 0;
+    Candidate selected{};
+    std::vector<Candidate> candidates;
     bool integer = false;
 };
 
@@ -1153,41 +1175,95 @@ static void run_cuda_transfers(const DeviceInfo& device, const RunOptions& optio
 static void run_cuda_profile_gemm(const DeviceInfo& device, const CublasLtDyn& lt, cudaStream_t stream,
                                   cudaEvent_t start, cudaEvent_t stop, RunReport& report,
                                   bool probe_fp32 = true) {
-    constexpr int m = 512, n = 4096, k = 4096;
-    constexpr size_t ws_bytes = 16 * 1024 * 1024;
+    constexpr int n = 4096, k = 4096;
+    constexpr size_t ws_bytes = 32 * 1024 * 1024;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device.index) != cudaSuccess) return;
+    const int sm = prop.major * 10 + prop.minor;
+    struct Config {
+        const char* dtype;
+        cudaDataType_t input, output;
+        int bits, pattern, min_sm;
+    };
+    constexpr Config configs[] = {
+        {"fp16", CUDA_R_16F, CUDA_R_16F, 16, 0x3a, 70},
+        {"bf16", CUDA_R_16BF, CUDA_R_16BF, 16, 0x3f, 80},
+#if CUDART_VERSION >= 11080
+        {"fp8", CUDA_R_8F_E4M3, CUDA_R_16F, 8, 0x38, 89},
+#endif
+#if CUDART_VERSION >= 12080
+        {"fp4", CUDA_R_4F_E2M1, CUDA_R_16F, 4, 0x22, 100},
+#endif
+        {"int8", CUDA_R_8I, CUDA_R_32I, 8, 1, 0},
+        {"fp32", CUDA_R_32F, CUDA_R_32F, 32, 1, 0},
+    };
     RunOptions opts;
     opts.warmup_iters = kCalibrationWarmups;
     opts.measured_iters = kCalibrationSamples;
-    for (const std::string_view dtype : {"fp16", "int8", "fp32"}) {
-        const bool fp32 = dtype == "fp32";
+    for (const auto& cfg : configs) {
+        const std::string_view dtype = cfg.dtype;
+        const bool fp32 = dtype == "fp32", int8 = dtype == "int8";
         if (fp32 && !probe_fp32) continue;
-        const bool int8 = dtype == "int8";
-        const size_t elem_bytes = fp32 ? sizeof(float) : int8 ? sizeof(int8_t) : sizeof(half);
-        CudaBuffer w, x, y, workspace;
-        const bool ready = w.fill(n * k * elem_bytes, stream) && x.fill(m * k * elem_bytes, stream) &&
-                           y.allocate(m * n * sizeof(float));
-        const bool workspace_ready = ready && workspace.allocate(ws_bytes);
+        const int m = fp32 || int8 ? 512 : 4096;
+        const bool fp4 = dtype == "fp4", fp8 = dtype == "fp8";
 
         BenchmarkEntry e;
         e.suite = "gemm";
-        e.name = fp32 ? "Profile FP32 GEMM" :
-                 int8 ? "Profile INT8 Tensor Core GEMM" : "Profile FP16 Tensor Core GEMM";
+        e.name = std::string("Profile GEMM ") + cfg.dtype;
         e.dtype = dtype;
         e.id = "cuda" + std::to_string(device.index) + ".gemm.profile." + e.dtype;
         e.backend = BackendKind::Cuda;
         e.device_index = device.index;
         e.shape = {{"M", m}, {"N", n}, {"K", k}};
+        if (sm < cfg.min_sm) {
+            e.status = "skip";
+            e.expected_skip = true;
+            e.notes = "Tensor Core input type unsupported on this CUDA architecture";
+            report.benchmarks.push_back(std::move(e));
+            continue;
+        }
+
+        const float one = 1.0f;
+        CudaBuffer w, x, y, workspace, a_scale, b_scale;
+        const bool ready = w.fill(size_t{n} * k * cfg.bits / 8, stream, cfg.pattern) &&
+                           x.fill(static_cast<size_t>(m) * k * cfg.bits / 8, stream, cfg.pattern) &&
+                           y.allocate(static_cast<size_t>(m) * n * (fp32 || int8 ? 4 : 2));
+        const bool scales_ready = ready && (fp4
+            // Block scales have a swizzled layout, but all entries are UE4M3 1.0.
+            ? a_scale.fill(n * k / 16, stream, 0x38) && b_scale.fill(m * k / 16, stream, 0x38)
+            : !fp8 || (a_scale.allocate(sizeof(one)) &&
+                cudaMemcpyAsync(a_scale.data, &one, sizeof(one), cudaMemcpyHostToDevice, stream) == cudaSuccess));
         TensorCoreMatmul matmul(lt);
         auto status = CUBLAS_STATUS_ALLOC_FAILED;
-        if (workspace_ready) {
-            status = fp32
-                ? matmul.prepare(m, n, k, CUDA_R_32F, CUDA_R_32F, CUBLAS_COMPUTE_32F, CUDA_R_32F, ws_bytes)
-                : matmul.prepare(m, n, k, int8, ws_bytes);
+        if (scales_ready && workspace.allocate(ws_bytes)) {
+            status = matmul.prepare(m, n, k, cfg.input, cfg.output,
+                int8 ? CUBLAS_COMPUTE_32I : CUBLAS_COMPUTE_32F, int8 ? CUDA_R_32I : CUDA_R_32F, ws_bytes,
+                int8 ? CUBLASLT_NUMERICAL_IMPL_FLAGS_IMMA : fp32 ? 0 : CUBLASLT_NUMERICAL_IMPL_FLAGS_HMMA,
+                a_scale.data, fp8 ? a_scale.data : b_scale.data, !fp32 && !int8);
         }
-        if (status == CUBLAS_STATUS_SUCCESS) {
-            e.timing = measure_cuda(opts, stream, start, stop, []() {}, [&]() {
+        const auto measure = [&](const RunOptions& options) {
+            return measure_cuda(options, stream, start, stop, []() {}, [&]() {
                 return matmul.run(w.data, x.data, y.data, workspace.data, stream);
             });
+        };
+        if (status == CUBLAS_STATUS_SUCCESS) {
+            if (!matmul.alternatives().empty()) {
+                auto trial = opts;
+                trial.warmup_iters = 2;
+                trial.measured_iters = 5;
+                double best_us = std::numeric_limits<double>::infinity();
+                const auto* best = &matmul.alternatives().front();
+                for (const auto& candidate : matmul.alternatives()) {
+                    matmul.select(candidate);
+                    if (const auto timing = measure(trial); timing && timing->median < best_us) {
+                        best = &candidate;
+                        best_us = timing->median;
+                    }
+                }
+                matmul.select(*best);
+                e.metrics.extra_numbers["cublaslt_candidates"] = static_cast<double>(matmul.alternatives().size());
+            }
+            e.timing = measure(opts);
         } else if (fp32 && ready) {
             cudaGetLastError();
             e.timing = measure_cuda(opts, stream, start, stop, []() {}, [&]() {
@@ -1201,6 +1277,7 @@ static void run_cuda_profile_gemm(const DeviceInfo& device, const CublasLtDyn& l
         if (e.timing) {
             e.metrics.achieved_tflops = 2.0 * m * n * k / (e.timing->median * 1e6);
             if (!fp32) e.metrics.extra_strings["compute_path"] = "tensor_core";
+            if (fp8 || fp4) e.notes = fp8 ? "E4M3 with tensorwide scales" : "NVFP4 E2M1 with block-16 UE4M3 scales";
         } else if (!fp32 && algorithm_unavailable(status)) {
             e.status = "skip";
             e.expected_skip = true;

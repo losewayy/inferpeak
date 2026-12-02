@@ -642,6 +642,8 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
         !read("measured_int8_tc_tflops", p.measured_int8_tc_tflops) ||
         !read("measured_fp32_tflops", p.measured_fp32_tflops, false) ||
         !read("measured_bf16_tc_tflops", p.measured_bf16_tc_tflops, false) ||
+        !read("measured_fp8_tc_tflops", p.measured_fp8_tc_tflops, false) ||
+        !read("measured_fp4_tc_tflops", p.measured_fp4_tc_tflops, false) ||
         !read("measured_dp4a_gemv_gbps", p.measured_dp4a_gemv_gbps) ||
         !read("launch_floor_us", p.launch_floor_us) || !read("graph_replay_us", p.graph_replay_us) ||
         !read("recommend_cuda_graph", p.recommend_cuda_graph) || !read("mmq_crossover_m", p.mmq_crossover_m) ||

@@ -271,6 +271,8 @@ struct DeviceProfile {
     double measured_int8_tc_tflops = 0.0;
     double measured_fp32_tflops = 0.0;
     double measured_bf16_tc_tflops = 0.0;
+    double measured_fp8_tc_tflops = 0.0;
+    double measured_fp4_tc_tflops = 0.0;
     double measured_dp4a_tops = 0.0;
     double measured_dp4a_gemv_gbps = 0.0;
     double launch_floor_us = 0.0;

@@ -472,6 +472,15 @@ void test_device_profile_peaks() {
     gemm.metrics.extra_strings["compute_path"] = "tensor_core";
     gemm.metrics.achieved_tflops = 60.0;
     report.benchmarks.push_back(gemm);
+    gemm.dtype = "fp8";
+    gemm.metrics.achieved_tflops = 80.0;
+    report.benchmarks.push_back(gemm);
+    gemm.dtype = "fp4";
+    gemm.metrics.achieved_tflops = 160.0;
+    report.benchmarks.push_back(gemm);
+    gemm.metrics.extra_strings.clear();
+    gemm.metrics.achieved_tflops = 999.0;
+    report.benchmarks.push_back(gemm);
 
     const auto profile = make_device_profile(report, device);
     auto& cpu = report.devices.emplace_back();
@@ -505,6 +514,9 @@ void test_device_profile_peaks() {
     CHECK(cuda_fields.find(R"("fp16_tflops": 42)") != std::string::npos);
     CHECK(cuda_fields.find(R"("fp32_tflops": 7.5)") != std::string::npos);
     CHECK(cuda_fields.find(R"("bf16_tflops": 60)") != std::string::npos);
+    CHECK(cuda_fields.find(R"("fp8_tflops": 80)") != std::string::npos);
+    CHECK(cuda_fields.find(R"("fp4_tflops": 160)") != std::string::npos);
+    CHECK(cpu_fields.find(R"("fp4_tflops": null)") != std::string::npos);
     CHECK(cuda_fields.find(R"("dp4a_tops": 11.125)") != std::string::npos);
     CHECK(cuda_fields.find(R"("l2_size_empirical": true)") != std::string::npos);
     CHECK(cuda_fields.find(R"("l2_size_source": "empirical")") != std::string::npos);
@@ -641,6 +653,9 @@ void test_device_profile_roundtrip() {
     p.empirical_l2_bytes = 24 * 1024 * 1024;
     p.reported_l2_bytes = 32 * 1024 * 1024;
     p.measured_fp16_tc_tflops = 123.45;
+    p.measured_bf16_tc_tflops = 121.5;
+    p.measured_fp8_tc_tflops = 240.0;
+    p.measured_fp4_tc_tflops = 415.0;
     p.measured_int8_tc_tflops = 234.56;
     p.measured_dp4a_gemv_gbps = 312.34;
     p.launch_floor_us = 9.1;
@@ -683,6 +698,7 @@ void test_device_profile_roundtrip() {
     CHECK(inferpeak::render_device_profile_v1_json(restored) == vk_json);
 
     p.host_ram_mb = p.cpu_ddr_bw_gbps = p.cpu_q4_gemv_gbps = p.pcie_h2d_gbps = p.pcie_d2h_gbps = p.pcie_latency_us = 0;
+    p.measured_bf16_tc_tflops = p.measured_fp8_tc_tflops = p.measured_fp4_tc_tflops = 0.0;
     auto legacy = inferpeak::render_device_profile_v1_json(p);
     // Remove the optional Tier 2 fields altogether, as in existing v1 files.
     const auto first_new_field = legacy.find(",\n  \"preferred_mmq_tile_m\"");
@@ -693,6 +709,7 @@ void test_device_profile_roundtrip() {
     std::ofstream(file.path, std::ios::binary) << legacy;
     CHECK(inferpeak::load_device_profile_file(file.path.string(), restored, err));
     CHECK(restored.host_ram_mb == 0 && restored.cpu_q4_gemv_gbps == 0 && restored.pcie_h2d_gbps == 0);
+    CHECK(restored.measured_bf16_tc_tflops == 0 && restored.measured_fp8_tc_tflops == 0 && restored.measured_fp4_tc_tflops == 0);
     CHECK(restored.preferred_mmq_tile_m == 0 && restored.preferred_mmq_tile_n == 0 &&
           restored.preferred_vk_gemv_rows == 0 && !restored.vk_supports_int_dot && !restored.calibrated);
     CHECK(restored.mmq_crossover_m == p.mmq_crossover_m && restored.preferred_gemv_rows_per_warp == 2);

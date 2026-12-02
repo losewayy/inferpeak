@@ -59,6 +59,8 @@ inline constexpr CeilingField kRooflineCeilings[] = {
     {"fp32_tflops", &DeviceProfile::measured_fp32_tflops},
     {"int8_tops", &DeviceProfile::measured_int8_tc_tflops},
     {"bf16_tflops", &DeviceProfile::measured_bf16_tc_tflops},
+    {"fp8_tflops", &DeviceProfile::measured_fp8_tc_tflops},
+    {"fp4_tflops", &DeviceProfile::measured_fp4_tc_tflops},
     {"dp4a_tops", &DeviceProfile::measured_dp4a_tops},
     {"dp4a_gemv_gbs", &DeviceProfile::measured_dp4a_gemv_gbps},
     {"vram_copy_bw_gbs", &DeviceProfile::measured_vram_copy_bw_gbps},

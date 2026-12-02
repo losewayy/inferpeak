@@ -408,6 +408,10 @@ static DeviceProfile reduce_device_profile(const RunReport& report, const Device
                 if (cuda && e.id.ends_with(".gemm.profile.int8")) record_peak(canonical_int8, throughput);
             } else if (e.dtype == "bf16" || e.dtype == "bf16_tc") {
                 record_peak(profile.measured_bf16_tc_tflops, throughput);
+            } else if (cuda && e.dtype == "fp8") {
+                record_peak(profile.measured_fp8_tc_tflops, throughput);
+            } else if (cuda && e.dtype == "fp4") {
+                record_peak(profile.measured_fp4_tc_tflops, throughput);
             }
         }
         if (cuda && !device.device_uuid.empty()) {
@@ -581,6 +585,8 @@ std::string render_device_profile_v1_json(const DeviceProfile& p) {
     }
     if (p.measured_fp32_tflops > 0.0) out << ",\n  \"measured_fp32_tflops\": " << p.measured_fp32_tflops;
     if (p.measured_bf16_tc_tflops > 0.0) out << ",\n  \"measured_bf16_tc_tflops\": " << p.measured_bf16_tc_tflops;
+    if (p.measured_fp8_tc_tflops > 0.0) out << ",\n  \"measured_fp8_tc_tflops\": " << p.measured_fp8_tc_tflops;
+    if (p.measured_fp4_tc_tflops > 0.0) out << ",\n  \"measured_fp4_tc_tflops\": " << p.measured_fp4_tc_tflops;
     if (p.host_ram_mb > 0.0) out << ",\n  \"host_ram_mb\": " << p.host_ram_mb;
     if (p.cpu_ddr_bw_gbps > 0.0) out << ",\n  \"cpu_ddr_bw_gbps\": " << p.cpu_ddr_bw_gbps;
     if (p.cpu_q4_gemv_gbps > 0.0) out << ",\n  \"cpu_q4_gemv_gbps\": " << p.cpu_q4_gemv_gbps;

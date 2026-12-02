@@ -144,6 +144,13 @@ if(INFERPEAK_BUILD_TESTS)
     target_compile_definitions(inferpeak_tests PRIVATE ${INFERPEAK_CPU_DEFS})
     add_test(NAME inferpeak_unit_tests COMMAND inferpeak_tests)
 
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME inferpeak_dit_tests
+            COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s tests -p test_dit.py)
+        set_tests_properties(inferpeak_dit_tests PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+
     find_program(INFERPEAK_NODE_EXECUTABLE node)
     if(INFERPEAK_NODE_EXECUTABLE)
         set(html_fixture "${CMAKE_CURRENT_BINARY_DIR}/inferpeak-html-fixture.html")
