@@ -5,6 +5,7 @@
 #include "inferpeak/stats.hpp"
 #include "cpu/cpu_simd.hpp"
 #include "calibration.hpp"
+#include "storage_probe.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -1283,6 +1284,98 @@ void test_cpu_dot_dispatch() {
 #endif
 }
 
+void test_storage_probe_measurements() {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() /
+                     ("inferpeak-storage-probe-test-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    constexpr uint64_t probe_bytes = 4ULL * 1024 * 1024;
+    inferpeak::StorageProfile profile;
+    try {
+        profile = inferpeak::run_storage_probe(dir.string(), probe_bytes, 64, 2);
+    } catch (...) {
+        fs::remove_all(dir, ec);
+        throw;
+    }
+    CHECK(profile.probe_bytes == probe_bytes);
+    CHECK(profile.rand4k_read_us.has_value() && *profile.rand4k_read_us > 0.0);
+    CHECK(profile.concurrent_read_64k_gbps.has_value() && *profile.concurrent_read_64k_gbps > 0.0);
+    CHECK(profile.concurrent_read_256k_gbps.has_value() && *profile.concurrent_read_256k_gbps > 0.0);
+    size_t leaked = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.is_regular_file()) ++leaked;
+    }
+    fs::remove_all(dir, ec);
+    CHECK(leaked == 0);
+}
+
+void test_storage_profile_roundtrip() {
+    using namespace inferpeak;
+    DeviceProfile p;
+    p.generated_at = "2026-12-04T00:00:00Z";
+    p.device_name = "CPU fixture";
+    p.backend = BackendKind::Cpu;
+    StorageProfile s;
+    s.rand4k_read_us = 91.25;
+    s.concurrent_read_64k_gbps = 3.5;
+    s.concurrent_read_256k_gbps = 6.75;
+    s.probe_bytes = 4ULL * 1024 * 1024;
+    s.direct_io = true;
+    p.storage = s;
+
+    const TempFile file(".json");
+    const auto json = render_device_profile_v1_json(p);
+    CHECK(json.find("\"storage\"") != std::string::npos);
+    CHECK(json.find("\"rand4k_read_us\": 91.25") != std::string::npos);
+    CHECK(json.find("\"direct_io\": true") != std::string::npos);
+    std::ofstream(file.path, std::ios::binary) << json;
+    DeviceProfile restored;
+    std::string err;
+    CHECK(load_device_profile_file(file.path.string(), restored, err));
+    CHECK(restored.storage.has_value());
+    CHECK(restored.storage->rand4k_read_us == s.rand4k_read_us);
+    CHECK(restored.storage->concurrent_read_64k_gbps == s.concurrent_read_64k_gbps);
+    CHECK(restored.storage->concurrent_read_256k_gbps == s.concurrent_read_256k_gbps);
+    CHECK(restored.storage->probe_bytes == s.probe_bytes);
+    CHECK(restored.storage->direct_io == s.direct_io);
+    CHECK(render_device_profile_v1_json(restored) == json);
+
+    // Absent storage must not be serialized and must round-trip cleanly.
+    p.storage.reset();
+    const auto plain = render_device_profile_v1_json(p);
+    CHECK(plain.find("\"storage\"") == std::string::npos);
+    std::ofstream(file.path, std::ios::binary) << plain;
+    CHECK(load_device_profile_file(file.path.string(), restored, err));
+    CHECK(!restored.storage.has_value());
+    CHECK(render_device_profile_v1_json(restored) == plain);
+
+    // Empty optional measurements serialize as null and round-trip.
+    StorageProfile partial;
+    partial.probe_bytes = 4096;
+    partial.direct_io = false;
+    p.storage = partial;
+    const auto null_json = render_device_profile_v1_json(p);
+    CHECK(null_json.find("\"rand4k_read_us\": null") != std::string::npos);
+    std::ofstream(file.path, std::ios::binary) << null_json;
+    CHECK(load_device_profile_file(file.path.string(), restored, err));
+    CHECK(restored.storage.has_value());
+    CHECK(!restored.storage->rand4k_read_us.has_value());
+    CHECK(!restored.storage->concurrent_read_64k_gbps.has_value());
+    CHECK(!restored.storage->concurrent_read_256k_gbps.has_value());
+    CHECK(restored.storage->probe_bytes == 4096);
+    CHECK(!restored.storage->direct_io);
+    CHECK(render_device_profile_v1_json(restored) == null_json);
+
+    // Bench report surfaces the top-level storage block only when present.
+    RunReport report;
+    report.storage = s;
+    CHECK(render_bench_report_v1_json(report).find("\"storage\"") != std::string::npos);
+    report.storage.reset();
+    CHECK(render_bench_report_v1_json(report).find("\"storage\"") == std::string::npos);
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -1311,6 +1404,8 @@ int main(int argc, char** argv) try {
     test_prefill_attention_dispatch();
     test_low_bit_and_trunk_estimates();
     test_cpu_dot_dispatch();
+    test_storage_probe_measurements();
+    test_storage_profile_roundtrip();
     std::cout << "inferpeak_tests: all unit tests passed\n";
     return 0;
 } catch (const std::exception& e) {

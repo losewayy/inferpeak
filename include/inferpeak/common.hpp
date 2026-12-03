@@ -240,6 +240,14 @@ struct MmqMeasurement {
     bool operator==(const MmqMeasurement&) const = default;
 };
 
+struct StorageProfile {
+    std::optional<double> rand4k_read_us;
+    std::optional<double> concurrent_read_64k_gbps;
+    std::optional<double> concurrent_read_256k_gbps;
+    uint64_t probe_bytes = 0;
+    bool direct_io = false;
+};
+
 struct DeviceProfile {
     std::string generated_at;
     std::string device_name;
@@ -296,6 +304,7 @@ struct DeviceProfile {
     double pcie_latency_us = 0.0;
     double pcie_h2d_latency_us = 0.0;
     double pcie_d2h_latency_us = 0.0;
+    std::optional<StorageProfile> storage;
 };
 
 struct RunReport {
@@ -307,6 +316,7 @@ struct RunReport {
     MethodologyInfo methodology;
     std::vector<DeviceProfile> device_profiles;
     std::vector<BenchmarkEntry> benchmarks;
+    std::optional<StorageProfile> storage;
 };
 
 struct RunOptions {
@@ -340,6 +350,8 @@ struct RunOptions {
     std::string diff_base_json;
     std::string diff_target_json;
     std::string command_line;
+    bool run_storage_probe = false;
+    std::string storage_probe_dir;
 };
 
 // NVML dynamic loader

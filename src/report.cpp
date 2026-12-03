@@ -61,6 +61,23 @@ void write_json_num(std::ostringstream& oss, double v, int precision = 6) {
     }
 }
 
+std::string storage_json_object(const StorageProfile& s, const std::string& key_indent) {
+    std::ostringstream o;
+    o << std::setprecision(std::numeric_limits<double>::max_digits10);
+    const auto opt = [&](const std::optional<double>& v) {
+        if (v.has_value() && std::isfinite(*v)) o << *v;
+        else o << "null";
+    };
+    o << "{\n"
+      << key_indent << "  \"rand4k_read_us\": "; opt(s.rand4k_read_us); o << ",\n"
+      << key_indent << "  \"concurrent_read_64k_gbps\": "; opt(s.concurrent_read_64k_gbps); o << ",\n"
+      << key_indent << "  \"concurrent_read_256k_gbps\": "; opt(s.concurrent_read_256k_gbps); o << ",\n"
+      << key_indent << "  \"probe_bytes\": " << s.probe_bytes << ",\n"
+      << key_indent << "  \"direct_io\": " << (s.direct_io ? "true" : "false") << "\n"
+      << key_indent << "}";
+    return o.str();
+}
+
 int shape_int(const BenchmarkEntry& e, const char* key, int minimum = 1) {
     const auto it = e.shape.find(key);
     return it != e.shape.end() && it->second >= minimum && it->second <= std::numeric_limits<int>::max()
@@ -487,6 +504,7 @@ static DeviceProfile reduce_device_profile(const RunReport& report, const Device
     profile.empirical_l2_bytes = l2_bytes;
     if (l2_bytes) profile.measured_l2_bw_gbps = l2_bw;
     remove_conflicting_mmq_measurements(profile.mmq_measurements);
+    profile.storage = report.storage;
     return profile;
 }
 
@@ -600,6 +618,7 @@ std::string render_device_profile_v1_json(const DeviceProfile& p) {
     if (p.pcie_latency_us > 0.0) out << ",\n  \"pcie_latency_us\": " << p.pcie_latency_us;
     if (p.pcie_h2d_latency_us > 0.0) out << ",\n  \"pcie_h2d_latency_us\": " << p.pcie_h2d_latency_us;
     if (p.pcie_d2h_latency_us > 0.0) out << ",\n  \"pcie_d2h_latency_us\": " << p.pcie_d2h_latency_us;
+    if (p.storage.has_value()) out << ",\n  \"storage\": " << storage_json_object(*p.storage, "  ");
     out << "\n}\n";
     return out.str();
 }
@@ -943,6 +962,10 @@ std::string render_bench_report_v1_json(const RunReport& report) {
             << "    \"measured_dp4a_tops\": " << profile.measured_dp4a_tops << ",\n"
             << "    \"measured_int8_tc_tflops\": " << profile.measured_int8_tc_tflops << "\n"
             << "  },\n";
+    }
+
+    if (report.storage.has_value()) {
+        oss << "  \"storage\": " << storage_json_object(*report.storage, "  ") << ",\n";
     }
 
     oss << "  \"hardware\": {\n";

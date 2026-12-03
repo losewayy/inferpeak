@@ -5,6 +5,7 @@
 #include "inferpeak/gguf_meta.hpp"
 #include "inferpeak/report.hpp"
 #include "inferpeak/stats.hpp"
+#include "storage_probe.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -46,6 +47,7 @@ void print_help() {
               << "  --html <path>                     Export self-contained interactive HTML report\n"
               << "  --compare <base.json>             Run and compare against baseline JSON\n"
               << "  --diff <base.json> <target.json>  Compare two bench_report.v1.json files offline\n"
+              << "  --storage-probe [dir]             Probe NVMe latency/bandwidth (optional temp dir)\n"
               << "  --list-devices                    Discover devices and exit\n"
               << "  --help                            Show this help message\n";
 }
@@ -166,6 +168,9 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
             if (!v1 || !v2) return false;
             opts.diff_base_json = v1;
             opts.diff_target_json = v2;
+        } else if (arg == "--storage-probe") {
+            opts.run_storage_probe = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') opts.storage_probe_dir = argv[++i];
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
             return false;
@@ -520,6 +525,22 @@ static int run_main(int argc, char** argv) {
             entry.metrics = {};
         } else if (entry.status == "skip" && !inferpeak::is_expected_skip(entry)) {
             entry.status = "fail";
+        }
+    }
+    if (opts.run_storage_probe) {
+        std::cout << "Running storage probe";
+        if (!opts.storage_probe_dir.empty()) std::cout << " in " << opts.storage_probe_dir;
+        std::cout << "...\n";
+        try {
+            report.storage = inferpeak::run_storage_probe(opts.storage_probe_dir);
+            if (report.storage->rand4k_read_us) {
+                std::cout << "Storage: 4k read " << *report.storage->rand4k_read_us
+                          << " us, 64k " << (report.storage->concurrent_read_64k_gbps.value_or(0.0))
+                          << " GB/s, 256k " << (report.storage->concurrent_read_256k_gbps.value_or(0.0))
+                          << " GB/s\n";
+            }
+        } catch (const std::exception& ex) {
+            std::cerr << "Storage probe failed: " << ex.what() << "\n";
         }
     }
     const bool has_measurements = std::any_of(report.benchmarks.begin(), report.benchmarks.end(),

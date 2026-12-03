@@ -37,6 +37,7 @@ set(INFERPEAK_SOURCES
     src/html_report.cpp
     src/diff.cpp
     src/nvml_loader.cpp
+    src/storage_probe.cpp
     ${INFERPEAK_CPU_SOURCES}
 )
 
@@ -135,6 +136,7 @@ if(INFERPEAK_BUILD_TESTS)
         src/html_report.cpp
         src/diff.cpp
         src/nvml_loader.cpp
+        src/storage_probe.cpp
         ${INFERPEAK_CPU_SOURCES}
     )
     target_include_directories(inferpeak_tests PRIVATE

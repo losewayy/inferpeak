@@ -707,6 +707,45 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
         }
         remove_conflicting_mmq_measurements(p.mmq_measurements);
     }
+    if (const auto* storage = root.get("storage")) {
+        if (!storage->is_obj()) {
+            err = "invalid device profile field storage";
+            return false;
+        }
+        StorageProfile sp;
+        const auto read_opt = [&](const char* key, std::optional<double>& dest) {
+            const auto* value = storage->get(key);
+            if (!value || value->is_null()) return true;
+            if (!value->is_num()) {
+                err = std::string("invalid storage field ") + key;
+                return false;
+            }
+            const double num = value->num(-1.0);
+            if (!std::isfinite(num) || num < 0.0) {
+                err = std::string("invalid storage field ") + key;
+                return false;
+            }
+            dest = num;
+            return true;
+        };
+        if (!read_opt("rand4k_read_us", sp.rand4k_read_us) ||
+            !read_opt("concurrent_read_64k_gbps", sp.concurrent_read_64k_gbps) ||
+            !read_opt("concurrent_read_256k_gbps", sp.concurrent_read_256k_gbps)) return false;
+        if (const auto* pb = storage->get("probe_bytes"); pb && !pb->is_null()) {
+            if (!pb->integer(sp.probe_bytes)) {
+                err = "invalid storage field probe_bytes";
+                return false;
+            }
+        }
+        if (const auto* dio = storage->get("direct_io"); dio && !dio->is_null()) {
+            if (!dio->is_bool()) {
+                err = "invalid storage field direct_io";
+                return false;
+            }
+            sp.direct_io = dio->boolean();
+        }
+        p.storage = std::move(sp);
+    }
     out = std::move(p);
     return true;
 }
