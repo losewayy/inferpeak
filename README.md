@@ -34,7 +34,7 @@ ctest --test-dir build --output-on-failure
 If an integrated GPU is also present, filter Vulkan ICDs with `VK_DRIVER_FILES` before listing devices or calibrating `device_profile.vulkan.json` so `--profile-dir` keeps both profiles cleanly separated:
 
 ```powershell
-$env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\nvtfi.inf_amd64_207c3c72885a8afe\nv-vk64.json'
+$env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\<nvidia_icd_dir>\nv-vk64.json'
 .\build\inferpeak.exe --backend vulkan --list-devices
 .\build\inferpeak.exe --backend vulkan --vulkan-device 0 --calibrate --profile-dir .\build --json bench_report.json
 ```
@@ -47,7 +47,7 @@ Also supports DiT denoising-step roofline profiling ([docs/dit-roofline.md](docs
 
 ## Ecosystem
 
-[fusionrt](https://github.com/losewayy/fusionrt) · [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) · [fusionrt-ui](https://github.com/losewayy/fusionrt-ui) · [kernprobe](https://github.com/losewayy/kernprobe)
+[fusionrt](https://github.com/losewayy/fusionrt) · [fusionrt WebUI](https://github.com/losewayy/fusionrt/tree/main/webui) · [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) · [kernprobe](https://github.com/losewayy/kernprobe)
 
 ## License
 

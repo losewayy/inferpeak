@@ -34,7 +34,7 @@ ctest --test-dir build --output-on-failure
 存在核显时，通过 `VK_DRIVER_FILES` 限定 NVIDIA ICD 后再执行 `--list-devices` 与 `--calibrate`，配合 `--profile-dir` 即可互不覆盖地生成双后端画像：
 
 ```powershell
-$env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\nvtfi.inf_amd64_207c3c72885a8afe\nv-vk64.json'
+$env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\<nvidia_icd_dir>\nv-vk64.json'
 .\build\inferpeak.exe --backend vulkan --list-devices
 .\build\inferpeak.exe --backend vulkan --vulkan-device 0 --calibrate --profile-dir .\build --json bench_report.json
 ```
@@ -47,7 +47,7 @@ $env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\nvtfi.inf
 
 ## 生态项目
 
-[fusionrt](https://github.com/losewayy/fusionrt) · [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) · [fusionrt-ui](https://github.com/losewayy/fusionrt-ui) · [kernprobe](https://github.com/losewayy/kernprobe)
+[fusionrt](https://github.com/losewayy/fusionrt) · [fusionrt WebUI](https://github.com/losewayy/fusionrt/tree/main/webui) · [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) · [kernprobe](https://github.com/losewayy/kernprobe)
 
 ## License
 
