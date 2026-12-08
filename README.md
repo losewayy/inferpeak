@@ -15,7 +15,7 @@ This is an early personal research tool used to collect `device_profile.json` ca
 ## Scope
 
 - **Hardware probes**: Memory transfer (H2D/D2H/D2D), L2 transition probing, kernel launch overhead, and measured GEMM/GEMV throughput (`FP16`, `INT8`, `DP4A`, `Q4`/`Q8` cold bandwidth, optional fusionrt MMQ calibration via `--mmq-measurements`).
-- **Profile export**: Writes `inferpeak.json`, standalone HTML reports, and UUID-bound `device_profile.json`.
+- **Profile export**: Writes `inferpeak.json`, standalone HTML reports, and UUID-bound profiles (`device_profile.json` via `--export-profile`, or backend-scoped `device_profile.cuda.json` / `device_profile.vulkan.json` via `--profile-dir`).
 - **Diffusion step roofline**: Profiles a single PyTorch/ComfyUI denoiser evaluation against measured CUDA ceilings. See [Diffusion step profiling](docs/dit-roofline.md).
 - **GGUF estimation**: Single-session memory, bandwidth, and compute bound estimation (`inferpeak estimate --gguf <path>`), including KV pages, GDN states, and hybrid CPU/GPU MoE transfer overhead.
 
@@ -32,25 +32,29 @@ ctest --test-dir build --output-on-failure
 Examples:
 
 ```bash
-./build/inferpeak --backend cuda --quick --json inferpeak.json --profile-dir ./build
-./build/inferpeak --backend vulkan --vulkan-device 1 --calibrate --profile-dir ./build --json bench_report.json
+./build/inferpeak --backend cuda --device 0 --calibrate --profile-dir ./build --json inferpeak.json
+./build/inferpeak --backend vulkan --vulkan-device 0 --calibrate --profile-dir ./build --json bench_report.json
 ./build/inferpeak estimate --gguf /path/to/model.gguf --profile ./build/device_profile.cuda.json
 ```
 
 Use `--profile-dir` with one backend and an existing directory to keep separate
-profiles, such as `device_profile.cuda.json` and `device_profile.vulkan.json`.
+profiles (`device_profile.cuda.json` and `device_profile.vulkan.json`) without
+overwriting each other.
 When more than one device is visible, select an index with `--device` or
 `--vulkan-device` instead of exporting an ambiguous profile. On Windows, a
-PowerShell example for NVIDIA Vulkan is:
+PowerShell example that pins Vulkan to the NVIDIA discrete GPU (preventing an
+integrated AMD/Intel GPU from being selected) is:
 
 ```powershell
-$env:VK_DRIVER_FILES = 'C:\path\to\nv-vk64.json'
+$env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\nvtfi.inf_amd64_207c3c72885a8afe\nv-vk64.json'
 .\build\inferpeak.exe --backend vulkan --list-devices
 .\build\inferpeak.exe --backend vulkan --vulkan-device 0 --calibrate --profile-dir .\build
 ```
 
 Use the index reported after setting `VK_DRIVER_FILES`; it need not match the
-CUDA index. The CLI prints which physical Vulkan adapter it benchmarks.
+CUDA index. The CLI prints the selected physical Vulkan adapter before sampling
+and embeds matching UUIDs (`584fd09f-b9f0-b452-3fdb-08f814bc0d96` on the tested
+RTX 5070 Ti Laptop GPU: CUDA `645.6 GB/s` HBM / `55.06 TFLOP/s` FP16 / `389.67 TFLOP/s` FP4; Vulkan `625.7 GB/s` / `13.59 TFLOP/s` FP16 Coop / `19.15 TFLOP/s` INT8 Coop).
 
 ## Notes and limits
 
