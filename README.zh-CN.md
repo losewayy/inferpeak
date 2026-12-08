@@ -1,26 +1,20 @@
 # inferpeak
 
-用于实测 GPU 与 CPU 显存带宽、缓存容量与计算吞吐（覆盖 CUDA、Vulkan 与 CPU）的 C++20 硬件测速工具（WIP）。
+面向 CUDA、Vulkan 与 CPU 的跨后端 Roofline 与微架构硬件测速工具。
 
 [English](README.md) | 简体中文
 
-这是一个个人早期研究工具，主要在 Windows（`sm_120` CUDA 与 Vulkan）上测试使用，用来给 [fusionrt](https://github.com/losewayy/fusionrt) 与 [kernprobe](https://github.com/losewayy/kernprobe) 提供真实设备校准档案（`device_profile.json`）。
+`inferpeak` 用于实测 GPU/CPU 的显存与内存带宽、L2 缓存拐点、算子启动延迟与峰值算力，导出绑定物理卡 UUID 的硬件画像（`device_profile.cuda.json` / `device_profile.vulkan.json`），为 [fusionrt](https://github.com/losewayy/fusionrt) 的分层与 MoE 调度以及 [kernprobe](https://github.com/losewayy/kernprobe) 的算子 Roofline 分析提供真实物理参数。
 
-## 关联项目（均处于 WIP 开发阶段）
+## 核心能力
 
-- [fusionrt](https://github.com/losewayy/fusionrt)：读取 `device_profile.json` 指导调度的大语言模型推理引擎。
-- [kernprobe](https://github.com/losewayy/kernprobe)：差分数值检验与算子 Roofline 归因工具。
-- [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT)：基于 `fusionrt_ops` 的 ComfyUI 节点扩展。
+- **访存与缓存阶梯探测**：覆盖 H2D / D2H / D2D 传输带宽、L1/L2 缓存阶梯实测拐点、单 Kernel 启动底噪与 CUDA Graph 回放开销。
+- **多精度算力与量化核标定**：实测 `FP32`、`FP16`/`BF16`、`FP8`、`FP4`、`INT8`、Vulkan 协同矩阵、量化 GEMV/MMQ 拐点，以及 CPU 内存与 AVX GEMV 吞吐。
+- **多格式导出与会话估算**：支持导出 `inferpeak.json`、独立 HTML 报告与按后端隔离的校准档案（`--profile-dir`），另提供 `inferpeak estimate --gguf <path>` 单会话显存/时间估值及 DiT 单步 Roofline 追踪（[docs/dit-roofline.md](docs/dit-roofline.md)）。
 
-## 功能范围
+## 编译与快速使用
 
-- **硬件微基准**：测量 H2D / D2H / D2D 传输带宽与启动延迟、L2 缓存容量拐点、kernel 启动开销，以及各类 GEMM / GEMV 实测吞吐（`FP16`、`INT8`、`DP4A`、`Q4`/`Q8` 冷读带宽，并可选通过 `--mmq-measurements` 接入 fusionrt MMQ 实测选路）。
-- **档案导出**：输出 `inferpeak.json`、独立 HTML 报告，以及绑定显卡 UUID 的硬件画像（`--export-profile` 输出 `device_profile.json`，`--profile-dir` 按后端分别输出 `device_profile.cuda.json` / `device_profile.vulkan.json`）。
-- **GGUF 负载估算**：单会话显存占用、带宽与算力下界估算（`inferpeak estimate --gguf <path>`），包含 KV 分页、GDN 状态以及混合 CPU/GPU MoE 的跨总线传输开销。
-
-## 编译与运行
-
-需要 CMake 3.24+ 与 C++20 编译器。CUDA（默认 `native`，可用 `-DCMAKE_CUDA_ARCHITECTURES=...` 指定或 `-DINFERPEAK_ENABLE_CUDA=OFF` 关闭）与 Vulkan（`VULKAN_SDK` 与 `glslc`）为可选项。CPU 后端在系统与硬件支持 AVX2 / FMA / F16C 时自动派发 SIMD 核函数。
+需要 CMake 3.24+ 与 C++20 编译器；CUDA（默认 `native`）与 Vulkan（`VULKAN_SDK` + `glslc`）为可选项。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -28,32 +22,44 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-常用示例：
+### 双后端独立画像导出
+
+指定单后端配合 `--profile-dir`，可分别生成互不覆盖的 `device_profile.cuda.json` 与 `device_profile.vulkan.json`：
 
 ```bash
+# 导出 CUDA 硬件画像
 ./build/inferpeak --backend cuda --device 0 --calibrate --profile-dir ./build --json inferpeak.json
-./build/inferpeak --backend vulkan --vulkan-device 0 --calibrate --profile-dir ./build --json bench_report.json
+
+# 按实测画像静态估算 GGUF 模型资源需求
 ./build/inferpeak estimate --gguf /path/to/model.gguf --profile ./build/device_profile.cuda.json
 ```
 
-指定单个后端并传入已有目录 `--profile-dir`，可分别生成
-`device_profile.cuda.json` 和 `device_profile.vulkan.json`，避免后跑的一方覆盖先跑的档案。发现多张卡时，需用
-`--device` 或 `--vulkan-device` 指定设备。Windows 双显卡环境下只让 Vulkan 加载 NVIDIA 独显 ICD（避免误选核显）：
+在同时存在核显与独立 NVIDIA 显卡的 Windows 环境下，运行 Vulkan 前建议通过 `VK_DRIVER_FILES` 固定 NVIDIA ICD，以免误选核显：
 
 ```powershell
 $env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\nvtfi.inf_amd64_207c3c72885a8afe\nv-vk64.json'
 .\build\inferpeak.exe --backend vulkan --list-devices
-.\build\inferpeak.exe --backend vulkan --vulkan-device 0 --calibrate --profile-dir .\build
+.\build\inferpeak.exe --backend vulkan --vulkan-device 0 --calibrate --profile-dir .\build --json bench_report.json
 ```
 
-设备编号以设置 `VK_DRIVER_FILES` 后的枚举结果为准，CUDA 与 Vulkan 编号可能不同。
-采样前会打印选中的 Vulkan 物理设备；在实测 RTX 5070 Ti Laptop GPU 上双后端均绑定同一硬件 UUID（CUDA：`645.6 GB/s` / FP16 `55.06 TFLOP/s` / FP4 `389.67 TFLOP/s`；Vulkan：`625.7 GB/s` / FP16 Coop `13.59 TFLOP/s` / INT8 Coop `19.15 TFLOP/s`）。
+多卡环境下需传入筛选后的 `--device` / `--vulkan-device` 编号；程序在采样前会明确打印选中的物理设备名称与 UUID。
 
-## 说明与限制
+## 实测参考（RTX 5070 Ti Laptop GPU）
 
-- 设备不支持的指标（例如部分集成显卡无法支持的协同矩阵类型）会在 JSON 中写为 `null`，不做推测外推。
-- `inferpeak estimate` 默认按无投机解码的单会话与均匀 MoE 路由建立静态估计，运行时动态缓存接纳不计入该静态估值。
-- Vulkan 队列不支持硬件时间戳时自动退回 submit-to-fence 计时；集成显卡下的 `pcie_*` 字段反映的是经共享系统内存的搬运耗时。
+| 后端 | 物理设备 / UUID | 实测峰值带宽 | 峰值算力 | 启动延迟下限 | 导出文件 |
+|---|---|---:|---:|---:|---|
+| CUDA (`sm_120`) | RTX 5070 Ti Laptop (`584fd09f-...`) | `645.6 GB/s` | `FP16 55.06` / `FP8 222.18` / `FP4 389.67 TFLOP/s` | `10.20 us`（Graph `0.45 us`） | `device_profile.cuda.json` |
+| Vulkan (NVIDIA ICD) | RTX 5070 Ti Laptop (`584fd09f-...`) | `625.7 GB/s` | `FP16 Coop 13.59` / `INT8 Coop 19.15 TFLOP/s` | `73.60 us` | `device_profile.vulkan.json` |
+
+## 说明与边界
+
+- 设备不支持的硬件特性（如部分核显缺少协同矩阵）在 JSON 中输出为 `null`，不做推测外推。
+- `inferpeak estimate` 基于无投机解码的单会话与均匀 MoE 路由假设建立静态上/下界。
+- Vulkan 队列缺少硬件时间戳时自动采用 submit-to-fence 计时口径。
+
+## 生态项目
+
+- [fusionrt](https://github.com/losewayy/fusionrt) · [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) · [fusionrt-ui](https://github.com/losewayy/fusionrt-ui) · [kernprobe](https://github.com/losewayy/kernprobe)
 
 ## License
 
