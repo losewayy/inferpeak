@@ -839,6 +839,33 @@ void test_calibration_selection() {
           render_device_profile_v1_json(make_device_profile(report, report.devices.at(1))));
 }
 
+void test_vulkan_profile_selection() {
+    using namespace inferpeak;
+    RunReport report;
+    for (const auto& [backend, index] : {std::pair{BackendKind::Cuda, 0},
+         std::pair{BackendKind::Vulkan, 0}, std::pair{BackendKind::Vulkan, 1},
+         std::pair{BackendKind::Cpu, 0}}) {
+        auto& device = report.devices.emplace_back();
+        device.backend = backend;
+        device.index = index;
+        auto& row = report.benchmarks.emplace_back();
+        row.backend = backend;
+        row.device_index = index;
+        row.timing = compute_timing_stats({1.0}, "us");
+    }
+    RunOptions options;
+    options.run_cuda = options.run_cpu = false;
+    options.vulkan_device_filter = 1;
+    CHECK(select_profile_device(report, options) == &report.devices[2]);
+    report.benchmarks[2].timing.reset();
+    CHECK(select_profile_device(report, options) == nullptr);
+
+    options.vulkan_device_filter = -1;
+    CHECK(select_profile_device(report, options) == &report.devices[1]);
+    report.benchmarks[1].timing.reset();
+    CHECK(select_profile_device(report, options) == nullptr);
+}
+
 void test_device_bound_mmq_import() {
     using namespace inferpeak;
     RunReport run;
@@ -1398,6 +1425,7 @@ int main(int argc, char** argv) try {
     test_markdown_literal_cells();
     test_device_profile_roundtrip();
     test_calibration_selection();
+    test_vulkan_profile_selection();
     test_device_bound_mmq_import();
     test_gguf_estimate();
     test_sparse_moe_estimate();

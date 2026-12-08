@@ -145,6 +145,10 @@ if(INFERPEAK_BUILD_TESTS)
     )
     target_compile_definitions(inferpeak_tests PRIVATE ${INFERPEAK_CPU_DEFS})
     add_test(NAME inferpeak_unit_tests COMMAND inferpeak_tests)
+    add_test(NAME inferpeak_profile_cli
+        COMMAND "${CMAKE_COMMAND}" "-DINFERPEAK=$<TARGET_FILE:inferpeak>"
+            "-DPROFILE_DIR=${CMAKE_CURRENT_BINARY_DIR}/profile-cli-test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_profile_cli.cmake")
 
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)

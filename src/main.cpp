@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -40,6 +41,7 @@ void print_help() {
               << "  --warmup <N>                      Warmup iterations (default: 5)\n"
               << "  --json <path>                     Export bench_report.v1.json\n"
               << "  --export-profile <path>           Export device_profile.v1 for the selected benchmarked device\n"
+              << "  --profile-dir <directory>        Export device_profile.<backend>.json for one selected device\n"
               << "  --calibrate                       Run only the short profile probes and candidate races\n"
               << "  --probe-profile <path>            Calibrate a CUDA, Vulkan, or CPU device without running full suites\n"
               << "  --mmq-measurements <bench.json>   Import offline FusionRT INT8 MMQ timings for the same CUDA device\n"
@@ -49,7 +51,9 @@ void print_help() {
               << "  --diff <base.json> <target.json>  Compare two bench_report.v1.json files offline\n"
               << "  --storage-probe [dir]             Probe NVMe latency/bandwidth (optional temp dir)\n"
               << "  --list-devices                    Discover devices and exit\n"
-              << "  --help                            Show this help message\n";
+              << "  --help                            Show this help message\n\n"
+              << "Vulkan: set VK_DRIVER_FILES to a driver manifest (e.g. NVIDIA nv-vk64.json)\n"
+              << "before launch. Use --backend vulkan --list-devices to see the resulting indices.\n";
 }
 
 bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
@@ -141,6 +145,14 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
             const char* v = need_val("--export-profile");
             if (!v) return false;
             opts.out_profile = v;
+        } else if (arg == "--profile-dir") {
+            const char* v = need_val("--profile-dir");
+            if (!v) return false;
+            if (!*v) {
+                std::cerr << "--profile-dir requires a nonempty directory path\n";
+                return false;
+            }
+            opts.profile_dir = v;
         } else if (arg == "--probe-profile" || arg == "--profile") {
             const char* v = need_val(arg.c_str());
             if (!v) return false;
@@ -187,6 +199,26 @@ bool parse_args(int argc, char** argv, inferpeak::RunOptions& opts) {
         opts.explicit_iters = false;
         opts.suite_transfer = opts.suite_cache = opts.suite_launch = false;
         opts.suite_gemm = opts.suite_context = opts.suite_llm = false;
+    }
+    if (!opts.profile_dir.empty()) {
+        if (!opts.out_profile.empty() || opts.list_devices || !opts.diff_base_json.empty()) {
+            std::cerr << "--profile-dir cannot be combined with an explicit profile path, --list-devices or --diff\n";
+            return false;
+        }
+        if (opts.run_cuda + opts.run_vulkan + opts.run_cpu != 1) {
+            std::cerr << "--profile-dir requires one backend: --backend cuda, vulkan or cpu\n";
+            return false;
+        }
+        const std::filesystem::path directory(std::u8string(opts.profile_dir.begin(), opts.profile_dir.end()));
+        std::error_code error;
+        if (!std::filesystem::is_directory(directory, error)) {
+            std::cerr << "--profile-dir is not an existing directory: " << opts.profile_dir << '\n';
+            return false;
+        }
+        const char* filename = opts.run_cuda ? "device_profile.cuda.json" :
+                               opts.run_vulkan ? "device_profile.vulkan.json" : "device_profile.cpu.json";
+        const auto output = (directory / filename).u8string();
+        opts.out_profile.assign(output.begin(), output.end());
     }
     if (!opts.mmq_measurements_file.empty() && (!opts.run_cuda || opts.out_profile.empty())) {
         std::cerr << "--mmq-measurements requires a CUDA backend and a profile output\n";
@@ -366,6 +398,20 @@ static int run_main(int argc, char** argv) {
         return 0;
     }
 
+    if (!opts.profile_dir.empty()) {
+        if (report.devices.empty()) {
+            std::cerr << "No device available for the selected profile backend\n";
+            return 2;
+        }
+        if (report.devices.size() != 1) {
+            std::cerr << "--profile-dir needs one device; select it with "
+                      << (opts.run_vulkan ? "--vulkan-device" : "--device") << " <index>\n";
+            return 2;
+        }
+        opts.device_index = report.devices.front().index;
+        if (opts.run_vulkan) opts.vulkan_device_filter = opts.device_index;
+    }
+
     if (opts.calibration_only && !opts.out_profile.empty()) {
         const auto candidate = std::find_if(report.devices.begin(), report.devices.end(), [&](const auto& d) {
             return opts.device_index < 0 || !opts.run_cuda || d.backend == BackendKind::Cuda ||
@@ -382,6 +428,20 @@ static int run_main(int argc, char** argv) {
         opts.run_cpu = selected.backend == BackendKind::Cpu;
         opts.device_index = selected.index;
         opts.vulkan_device_filter = selected.index;
+    }
+
+    if (!opts.out_profile.empty() && opts.run_vulkan) {
+        for (const auto& device : report.devices) {
+            if (device.backend != BackendKind::Vulkan) continue;
+            std::cout << "Vulkan benchmark adapter [vulkan:" << device.index << "] " << device.name
+                      << " (" << device.vendor << "), UUID " << device.device_uuid << '\n';
+        }
+        const auto* driver_files = std::getenv("VK_DRIVER_FILES");
+        if (!driver_files || !*driver_files) {
+            std::cout << "To restrict Vulkan to NVIDIA on a multi-GPU system, set VK_DRIVER_FILES to "
+                         "the absolute path to nv-vk64.json before launch. Vulkan and CUDA indices can differ.\n";
+        }
+        std::cout << std::flush;
     }
 
     const auto nvml_device = std::find_if(report.devices.begin(), report.devices.end(), [&](const auto& d) {
@@ -604,7 +664,9 @@ static int run_main(int argc, char** argv) {
             std::cerr << "Failed to write device profile to " << opts.out_profile << "\n";
             return 2;
         }
-        std::cout << "Wrote device profile for " << profile.device_name << " to " << opts.out_profile << "\n";
+        std::cout << "Wrote device profile for " << profile.device_name << " ["
+                  << inferpeak::to_string(profile.backend) << ':' << profile.device_index << "] to "
+                  << opts.out_profile << "\n";
     }
     return run_succeeded ? 0 : 2;
 }

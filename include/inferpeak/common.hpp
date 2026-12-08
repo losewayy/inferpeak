@@ -346,6 +346,7 @@ struct RunOptions {
     std::string out_md;
     std::string out_html;
     std::string out_profile;
+    std::string profile_dir;
     std::string compare_base_json;
     std::string diff_base_json;
     std::string diff_target_json;

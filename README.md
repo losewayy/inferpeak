@@ -32,10 +32,25 @@ ctest --test-dir build --output-on-failure
 Examples:
 
 ```bash
-./build/inferpeak --backend cuda --quick --json inferpeak.json --export-profile device_profile.json
-./build/inferpeak --backend vulkan --device 1 --calibrate --export-profile device_profile.json --json bench_report.json
-./build/inferpeak estimate --gguf /path/to/model.gguf --profile device_profile.json
+./build/inferpeak --backend cuda --quick --json inferpeak.json --profile-dir ./build
+./build/inferpeak --backend vulkan --vulkan-device 1 --calibrate --profile-dir ./build --json bench_report.json
+./build/inferpeak estimate --gguf /path/to/model.gguf --profile ./build/device_profile.cuda.json
 ```
+
+Use `--profile-dir` with one backend and an existing directory to keep separate
+profiles, such as `device_profile.cuda.json` and `device_profile.vulkan.json`.
+When more than one device is visible, select an index with `--device` or
+`--vulkan-device` instead of exporting an ambiguous profile. On Windows, a
+PowerShell example for NVIDIA Vulkan is:
+
+```powershell
+$env:VK_DRIVER_FILES = 'C:\path\to\nv-vk64.json'
+.\build\inferpeak.exe --backend vulkan --list-devices
+.\build\inferpeak.exe --backend vulkan --vulkan-device 0 --calibrate --profile-dir .\build
+```
+
+Use the index reported after setting `VK_DRIVER_FILES`; it need not match the
+CUDA index. The CLI prints which physical Vulkan adapter it benchmarks.
 
 ## Notes and limits
 

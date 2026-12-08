@@ -248,8 +248,12 @@ const BenchmarkEntry* select_calibration_winner(const RunReport& report, const D
 const DeviceInfo* select_profile_device(const RunReport& report, const RunOptions& options) {
     const auto backend = options.run_cuda ? BackendKind::Cuda :
                          options.run_vulkan ? BackendKind::Vulkan : BackendKind::Cpu;
+    const bool single_backend = options.run_cuda + options.run_vulkan + options.run_cpu == 1;
     const auto device = std::find_if(report.devices.begin(), report.devices.end(), [&](const auto& dev) {
-        if (options.device_index >= 0 && (dev.backend != backend || dev.index != options.device_index)) return false;
+        if ((single_backend || options.device_index >= 0) && dev.backend != backend) return false;
+        if (options.device_index >= 0 && dev.index != options.device_index) return false;
+        if (dev.backend == BackendKind::Vulkan && options.vulkan_device_filter >= 0 &&
+            dev.index != options.vulkan_device_filter) return false;
         const auto matches = [&](const auto& row) {
             return row.backend == dev.backend && row.device_index == dev.index;
         };

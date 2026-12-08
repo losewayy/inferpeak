@@ -31,10 +31,23 @@ ctest --test-dir build --output-on-failure
 常用示例：
 
 ```bash
-./build/inferpeak --backend cuda --quick --json inferpeak.json --export-profile device_profile.json
-./build/inferpeak --backend vulkan --device 1 --calibrate --export-profile device_profile.json --json bench_report.json
-./build/inferpeak estimate --gguf /path/to/model.gguf --profile device_profile.json
+./build/inferpeak --backend cuda --quick --json inferpeak.json --profile-dir ./build
+./build/inferpeak --backend vulkan --vulkan-device 1 --calibrate --profile-dir ./build --json bench_report.json
+./build/inferpeak estimate --gguf /path/to/model.gguf --profile ./build/device_profile.cuda.json
 ```
+
+指定单个后端并传入已有目录 `--profile-dir`，可分别生成
+`device_profile.cuda.json` 和 `device_profile.vulkan.json`。发现多张卡时，需用
+`--device` 或 `--vulkan-device` 指定设备。Windows 下只让 Vulkan 加载 NVIDIA 驱动：
+
+```powershell
+$env:VK_DRIVER_FILES = 'C:\path\to\nv-vk64.json'
+.\build\inferpeak.exe --backend vulkan --list-devices
+.\build\inferpeak.exe --backend vulkan --vulkan-device 0 --calibrate --profile-dir .\build
+```
+
+设备编号以设置 `VK_DRIVER_FILES` 后的枚举结果为准，CUDA 与 Vulkan 编号可能不同。
+采样前会打印选中的 Vulkan 物理设备。
 
 ## 说明与限制
 
