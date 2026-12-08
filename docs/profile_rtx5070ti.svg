@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="450" viewBox="0 0 960 450" role="img" aria-labelledby="title desc">
+<title id="title">inferpeak Dual-Backend Calibration</title>
+<desc id="desc">Measured bandwidth and compute ceilings for CUDA and Vulkan on RTX 5070 Ti Laptop GPU.</desc>
+<rect width="960" height="450" rx="16" fill="#0f172a"/>
+<g font-family="Segoe UI, Inter, Arial, sans-serif" fill="#f8fafc">
+<text x="32" y="42" font-size="22" font-weight="700">Dual-Backend Calibration · RTX 5070 Ti Laptop GPU</text>
+<text x="32" y="66" font-size="13.5" fill="#94a3b8">Both backends bound to hardware UUID 584fd09f-b9f0-b452-3fdb-08f814bc0d96</text>
+
+<rect x="32" y="84" width="12" height="12" rx="3" fill="#38bdf8"/>
+<text x="50" y="95" font-size="13">CUDA (sm_120 · device_profile.cuda.json)</text>
+<rect x="340" y="84" width="12" height="12" rx="3" fill="#2dd4bf"/>
+<text x="358" y="95" font-size="13">Vulkan dGPU (nv-vk64.json · device_profile.vulkan.json)</text>
+<rect x="32" y="112" width="896" height="1" fill="#293850"/>
+
+<text x="32" y="140" font-size="16" font-weight="650">Measured Device Memory Bandwidth (GB/s)</text>
+<text x="32" y="172" font-size="14" font-weight="600">CUDA D2D / HBM</text>
+<rect x="250" y="158" width="540" height="15" rx="4" fill="#23324a"/>
+<rect x="250" y="158" width="498.05" height="15" rx="4" fill="#38bdf8"/>
+<text x="928" y="171" font-size="13.5" font-weight="600" fill="#38bdf8" text-anchor="end">645.6 GB/s</text>
+
+<text x="32" y="202" font-size="14" font-weight="600">Vulkan VRAM Copy</text>
+<rect x="250" y="188" width="540" height="15" rx="4" fill="#23324a"/>
+<rect x="250" y="188" width="482.70" height="15" rx="4" fill="#2dd4bf"/>
+<text x="928" y="201" font-size="13.5" font-weight="600" fill="#2dd4bf" text-anchor="end">625.7 GB/s</text>
+
+<rect x="32" y="226" width="896" height="1" fill="#293850"/>
+
+<text x="32" y="254" font-size="16" font-weight="650">Measured Peak Compute Ceilings (TFLOP/s)</text>
+<text x="32" y="286" font-size="14" font-weight="600">CUDA FP4 Tensor</text>
+<rect x="250" y="272" width="540" height="14" rx="4" fill="#23324a"/>
+<rect x="250" y="272" width="526.05" height="14" rx="4" fill="#38bdf8"/>
+<text x="928" y="284" font-size="13.5" font-weight="600" fill="#38bdf8" text-anchor="end">389.67 TFLOP/s</text>
+
+<text x="32" y="314" font-size="14" font-weight="600">CUDA FP8 Tensor</text>
+<rect x="250" y="300" width="540" height="14" rx="4" fill="#23324a"/>
+<rect x="250" y="300" width="299.94" height="14" rx="4" fill="#38bdf8"/>
+<text x="928" y="312" font-size="13.5" font-weight="600" fill="#38bdf8" text-anchor="end">222.18 TFLOP/s</text>
+
+<text x="32" y="342" font-size="14" font-weight="600">CUDA FP16 Tensor</text>
+<rect x="250" y="328" width="540" height="14" rx="4" fill="#23324a"/>
+<rect x="250" y="328" width="74.33" height="14" rx="4" fill="#38bdf8"/>
+<text x="928" y="340" font-size="13.5" font-weight="600" fill="#38bdf8" text-anchor="end">55.06 TFLOP/s</text>
+
+<text x="32" y="370" font-size="14" font-weight="600">Vulkan INT8 Coop</text>
+<rect x="250" y="356" width="540" height="14" rx="4" fill="#23324a"/>
+<rect x="250" y="356" width="25.86" height="14" rx="4" fill="#2dd4bf"/>
+<text x="928" y="368" font-size="13.5" font-weight="600" fill="#2dd4bf" text-anchor="end">19.15 TFLOP/s</text>
+
+<text x="32" y="398" font-size="14" font-weight="600">Vulkan FP16 Coop</text>
+<rect x="250" y="384" width="540" height="14" rx="4" fill="#23324a"/>
+<rect x="250" y="384" width="18.34" height="14" rx="4" fill="#2dd4bf"/>
+<text x="928" y="396" font-size="13.5" font-weight="600" fill="#2dd4bf" text-anchor="end">13.59 TFLOP/s</text>
+
+<text x="32" y="430" font-size="12" fill="#94a3b8">Launch floor: CUDA 10.20 us (Graph replay 0.45 us) · Vulkan QueueSubmit 73.60 us.</text>
+</g></svg>

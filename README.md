@@ -4,37 +4,34 @@ Cross-backend Roofline and microarchitecture hardware profiler for CUDA, Vulkan,
 
 English | [简体中文](README.zh-CN.md)
 
-`inferpeak` measures real device memory bandwidth, cache transition cliffs, kernel launch overhead, and compute ceilings, exporting UUID-bound hardware calibration profiles (`device_profile.cuda.json`, `device_profile.vulkan.json`) used by [fusionrt](https://github.com/losewayy/fusionrt) for layer/MoE scheduling and [kernprobe](https://github.com/losewayy/kernprobe) for operator roofline analysis.
+`inferpeak` measures real device memory bandwidth, L1/L2 cache transition cliffs, kernel launch floors, and compute ceilings—exporting UUID-bound calibration files (`device_profile.cuda.json`, `device_profile.vulkan.json`) that guide [fusionrt](https://github.com/losewayy/fusionrt) memory placement and [kernprobe](https://github.com/losewayy/kernprobe) roofline analysis.
 
-## Capabilities
+```mermaid
+flowchart LR
+    P["inferpeak --calibrate --profile-dir ./out"] --> C["device_profile.cuda.json<br/>device_profile.vulkan.json"]
+    P --> R["inferpeak.json + HTML Roofline Report"]
+    C --> E["inferpeak estimate --gguf model.gguf"]
+    C --> F["fusionrt cost_model / kernprobe"]
+```
 
-- **Memory & Cache Probes**: Sweeps H2D/D2H/D2D transfers, L1/L2 cache ladders to pinpoint effective L2 capacity, single-launch overhead, and CUDA Graph replay floor.
-- **Compute & Quantized Kernel Ceilings**: Profiles `FP32`, `FP16`/`BF16`, `FP8`, `FP4`, `INT8`, Vulkan cooperative matrices, quantized GEMV/MMQ sweep curves, and host CPU DDR/AVX GEMV throughput.
-- **Profile Export & Session Estimator**: Emits `inferpeak.json`, standalone HTML reports, and per-backend JSON profiles (`--profile-dir`). Includes `inferpeak estimate --gguf <path>` for static session memory/latency bounds and DiT step roofline tracing ([docs/dit-roofline.md](docs/dit-roofline.md)).
-
-## Build & Quick Start
-
-Requires CMake 3.24+ and a C++20 compiler. CUDA (`native` by default) and Vulkan (`VULKAN_SDK` + `glslc`) are optional.
+## Quick Start
 
 ```bash
+# Build (CMake 3.24+, C++20; CUDA and Vulkan optional)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-```
 
-### Dual-backend calibration
-
-Pass `--profile-dir` with a single backend to write `device_profile.cuda.json` and `device_profile.vulkan.json` side by side without overwriting:
-
-```bash
-# CUDA profile
+# Calibrate CUDA and save to device_profile.cuda.json
 ./build/inferpeak --backend cuda --device 0 --calibrate --profile-dir ./build --json inferpeak.json
 
-# GGUF single-session memory and compute estimate
+# Estimate single-session VRAM and latency on a GGUF file
 ./build/inferpeak estimate --gguf /path/to/model.gguf --profile ./build/device_profile.cuda.json
 ```
 
-On Windows systems with an integrated GPU alongside a discrete NVIDIA GPU, restrict Vulkan loader ICD discovery with `VK_DRIVER_FILES` so the discrete GPU is benchmarked:
+### Pinning Vulkan to a discrete GPU on Windows
+
+If an integrated GPU is also present, filter Vulkan ICDs with `VK_DRIVER_FILES` before listing devices or calibrating `device_profile.vulkan.json` so `--profile-dir` keeps both profiles cleanly separated:
 
 ```powershell
 $env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\nvtfi.inf_amd64_207c3c72885a8afe\nv-vk64.json'
@@ -42,24 +39,15 @@ $env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\nvtfi.inf
 .\build\inferpeak.exe --backend vulkan --vulkan-device 0 --calibrate --profile-dir .\build --json bench_report.json
 ```
 
-Use `--device` / `--vulkan-device` with the post-filter index; `inferpeak` prints the chosen physical adapter before sampling.
-
 ## Reference Profile (RTX 5070 Ti Laptop GPU)
 
-| Backend | Adapter / UUID | Peak BW | Peak Compute | Launch Floor | Profile Output |
-|---|---|---:|---:|---:|---|
-| CUDA (`sm_120`) | RTX 5070 Ti Laptop (`584fd09f-...`) | `645.6 GB/s` | `FP16 55.06` / `FP8 222.18` / `FP4 389.67 TFLOP/s` | `10.20 us` (Graph `0.45 us`) | `device_profile.cuda.json` |
-| Vulkan (NVIDIA ICD) | RTX 5070 Ti Laptop (`584fd09f-...`) | `625.7 GB/s` | `FP16 Coop 13.59` / `INT8 Coop 19.15 TFLOP/s` | `73.60 us` | `device_profile.vulkan.json` |
+![Dual-backend calibration ceilings on RTX 5070 Ti Laptop GPU](docs/profile_rtx5070ti.svg)
 
-## Notes
+Also supports DiT denoising-step roofline profiling ([docs/dit-roofline.md](docs/dit-roofline.md)). Unsupported metrics emit `null` rather than guesses, and Vulkan uses submit-to-fence timing when hardware queue timestamps are absent.
 
-- Unsupported hardware capabilities (e.g., cooperative matrix shapes absent on integrated GPUs) are recorded as JSON `null` rather than extrapolated.
-- `inferpeak estimate` models non-speculative single sessions with uniform MoE routing.
-- Vulkan falls back to submit-to-fence timing when queue hardware timestamps are unavailable.
+## Ecosystem
 
-## Related projects
-
-- [fusionrt](https://github.com/losewayy/fusionrt) · [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) · [fusionrt-ui](https://github.com/losewayy/fusionrt-ui) · [kernprobe](https://github.com/losewayy/kernprobe)
+[fusionrt](https://github.com/losewayy/fusionrt) · [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) · [fusionrt-ui](https://github.com/losewayy/fusionrt-ui) · [kernprobe](https://github.com/losewayy/kernprobe)
 
 ## License
 
