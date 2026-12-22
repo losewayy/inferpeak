@@ -158,6 +158,9 @@ if(INFERPEAK_BUILD_TESTS)
         add_test(NAME inferpeak_bounds_tests
             COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s tests -p test_bounds.py)
         set_tests_properties(inferpeak_bounds_tests PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME inferpeak_objective_tests
+            COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s tests -p test_objective.py)
+        set_tests_properties(inferpeak_objective_tests PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
 
     find_program(INFERPEAK_NODE_EXECUTABLE node)

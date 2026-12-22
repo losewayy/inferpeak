@@ -48,6 +48,7 @@ $env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\<nvidia_i
 另支持 DiT 去噪单步 Roofline 采集（[docs/dit-roofline.md](docs/dit-roofline.md)）；硬件不支持的指标在 JSON 中记录为 `null` 不做推测，Vulkan 无硬件时间戳时回退至 submit-to-fence 计时。
 
 对于可能并行的多项资源开销和串行依赖，可[离线计算任务的严格耗时下界与校准参考值](docs/bounds.md)。
+还可以[比较投机策略的预计耗时，计算资源分配的可行范围](docs/objective.md)，提前排除超出时间预算的方案。
 
 ## 生态项目
 

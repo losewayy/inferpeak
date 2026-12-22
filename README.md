@@ -48,6 +48,7 @@ $env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\<nvidia_i
 Also supports DiT denoising-step roofline profiling ([docs/dit-roofline.md](docs/dit-roofline.md)). Unsupported metrics emit `null` rather than guesses, and Vulkan uses submit-to-fence timing when hardware queue timestamps are absent.
 
 For overlapping resource demands and serial dependencies, [compare a workload against strict and calibrated time bounds](docs/bounds.md) offline.
+Use [policy forecasts and allocation constraints](docs/objective.md) to compare speculative policies or rule out infeasible work splits.
 
 ## Ecosystem
 
