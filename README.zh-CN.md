@@ -29,6 +29,8 @@ ctest --test-dir build --output-on-failure
 ./build/inferpeak estimate --gguf /path/to/model.gguf --profile ./build/device_profile.cuda.json
 ```
 
+运行 FusionRT 时用 `--profile ./build/device_profile.cuda.json` 指定同一份档案。分析算子时运行 `python -m kernprobe roofline --profile ./build/device_profile.cuda.json --trace ops.json --backend cuda`。切换工作目录后请使用绝对路径。按后端导出不会覆盖旧的 `device_profile.json`，FusionRT 在每个搜索目录内优先选择对应后端的文件。比较引擎版本时，A/B 两侧应显式指定同一份档案。
+
 ### Windows 双显卡锁定 NVIDIA Vulkan 独显
 
 存在核显时，通过 `VK_DRIVER_FILES` 限定 NVIDIA ICD 后再执行 `--list-devices` 与 `--calibrate`，配合 `--profile-dir` 即可互不覆盖地生成双后端画像：

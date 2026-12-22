@@ -13,6 +13,10 @@ expect_error("requires one backend" --backend all --profile-dir "${PROFILE_DIR}"
 expect_error("explicit profile path" --backend vulkan --profile-dir "${PROFILE_DIR}"
     --probe-profile "${PROFILE_DIR}/legacy.json")
 
+set(untouched device_profile.json device_profile.cuda.json device_profile.vulkan.json)
+foreach(name IN LISTS untouched)
+    file(WRITE "${PROFILE_DIR}/${name}" "keep ${name}")
+endforeach()
 execute_process(COMMAND "${INFERPEAK}" --backend cpu --calibrate --profile-dir "${PROFILE_DIR}"
     RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT code EQUAL 0)
@@ -20,6 +24,12 @@ if(NOT code EQUAL 0)
 endif()
 
 file(READ "${PROFILE_DIR}/device_profile.cpu.json" profile)
+foreach(name IN LISTS untouched)
+    file(READ "${PROFILE_DIR}/${name}" other)
+    if(NOT other STREQUAL "keep ${name}")
+        message(FATAL_ERROR "CPU profile export changed ${name}")
+    endif()
+endforeach()
 string(JSON schema GET "${profile}" schema_version)
 string(JSON backend GET "${profile}" backend)
 if(NOT schema STREQUAL "device_profile.v1" OR NOT backend STREQUAL "cpu")

@@ -29,6 +29,8 @@ ctest --test-dir build --output-on-failure
 ./build/inferpeak estimate --gguf /path/to/model.gguf --profile ./build/device_profile.cuda.json
 ```
 
+Pass the same file to FusionRT with `--profile ./build/device_profile.cuda.json` and to `python -m kernprobe roofline --profile ./build/device_profile.cuda.json --trace ops.json --backend cuda`. Use an absolute path when switching directories. Exporting a backend-specific file leaves any older `device_profile.json` in place. FusionRT checks the backend-specific file before the legacy filename in each search directory. Pin the same file on both sides of an engine A/B run.
+
 ### Pinning Vulkan to a discrete GPU on Windows
 
 If an integrated GPU is also present, filter Vulkan ICDs with `VK_DRIVER_FILES` before listing devices or calibrating `device_profile.vulkan.json` so `--profile-dir` keeps both profiles cleanly separated:
