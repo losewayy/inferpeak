@@ -436,7 +436,9 @@ bool load_bench_report_v1_json(const std::string& json_text, RunReport& out, std
                     !read(dv, "vendor", d.vendor) || !read(dv, "pci_bus_id", d.pci_bus_id) ||
                     !read(dv, "driver_version", d.driver_version) || !read(dv, "runtime_version", d.runtime_version) ||
                     !read(dv, "compute_capability", d.compute_capability) ||
-                    !read(dv, "l2_cache_bytes", d.l2_cache_bytes) || !read(dv, "l2_size_heuristic", d.l2_size_heuristic) ||
+                    !read(dv, "l2_cache_bytes", d.l2_cache_bytes) ||
+                    !read(dv, "shared_mem_per_sm_bytes", d.shared_mem_per_sm_bytes) ||
+                    !read(dv, "l2_size_heuristic", d.l2_size_heuristic) ||
                     !read(dv, "vram_total_mb", d.vram_total_mb) || !read(dv, "sm_count", d.sm_count) ||
                     !read(dv, "subgroup_size", d.subgroup_size) ||
                     !read(dv, "cooperative_matrix", d.cooperative_matrix) ||
@@ -609,6 +611,7 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
             } else if constexpr (std::is_same_v<T, bool>) {
                 if (value->is_bool()) { dest = value->boolean(); return true; }
             } else if constexpr (std::is_floating_point_v<T>) {
+                if (!required && value->is_null()) return true;
                 const double num = value->num(-1.0);
                 if (std::isfinite(num) && num >= 0.0) { dest = num; return true; }
             } else if (value->integer(dest)) {
@@ -658,7 +661,8 @@ bool load_device_profile_file(const std::string& path, DeviceProfile& out, std::
         !read("cpu_q4_gemv_gbps", p.cpu_q4_gemv_gbps, false) || !read("pcie_h2d_gbps", p.pcie_h2d_gbps, false) ||
         !read("pcie_d2h_gbps", p.pcie_d2h_gbps, false) || !read("pcie_latency_us", p.pcie_latency_us, false) ||
         !read("pcie_h2d_latency_us", p.pcie_h2d_latency_us, false) ||
-        !read("pcie_d2h_latency_us", p.pcie_d2h_latency_us, false)) return false;
+        !read("pcie_d2h_latency_us", p.pcie_d2h_latency_us, false) ||
+        !read("pcie_latency_source", p.pcie_latency_source, false)) return false;
     bool heuristic = false;
     if (!read("l2_size_heuristic", heuristic, false)) return false;
     if (heuristic && !root.get("heuristic_l2_bytes")) {

@@ -25,8 +25,8 @@ ctest --test-dir build --output-on-failure
 # Calibrate CUDA and save to device_profile.cuda.json
 ./build/inferpeak --backend cuda --device 0 --calibrate --profile-dir ./build --json inferpeak.json
 
-# Estimate single-session VRAM and latency on a GGUF file
-./build/inferpeak estimate --gguf /path/to/model.gguf --profile ./build/device_profile.cuda.json
+# Estimate single-session VRAM and latency on a GGUF file (optional reserve for OS/WDDM budget)
+./build/inferpeak estimate --gguf /path/to/model.gguf --profile ./build/device_profile.cuda.json --vram-reserve-mb 0
 ```
 
 Pass the same file to FusionRT with `--profile ./build/device_profile.cuda.json` and to `python -m kernprobe roofline --profile ./build/device_profile.cuda.json --trace ops.json --backend cuda`. Use an absolute path when switching directories. Exporting a backend-specific file leaves any older `device_profile.json` in place. FusionRT checks the backend-specific file before the legacy filename in each search directory. Pin the same file on both sides of an engine A/B run.
@@ -47,8 +47,21 @@ $env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\<nvidia_i
 
 Also supports DiT denoising-step roofline profiling ([docs/dit-roofline.md](docs/dit-roofline.md)). Unsupported metrics emit `null` rather than guesses, and Vulkan uses submit-to-fence timing when hardware queue timestamps are absent.
 
-For overlapping resource demands and serial dependencies, [compare a workload against strict and calibrated time bounds](docs/bounds.md) offline.
-Use [policy forecasts and allocation constraints](docs/objective.md) to compare speculative policies or rule out infeasible work splits.
+`vram_total_mb` and `host_ram_mb` in `device_profile.v1` and `estimate` represent **static physical capacities**, not live OS or Windows WDDM usable budgets after desktop/driver reserve. Pass `--vram-reserve-mb <MiB>` / `--ram-reserve-mb <MiB>` to `inferpeak estimate` (default `0`) when modeling reserved headroom.
+
+## `device_profile.v1` Field Consumers
+
+| Group | Fields | Consumer |
+| --- | --- | --- |
+| Identity & static capacity | `schema_version`, `generated_at`, `device_name`, `device_index`, `device_uuid`, `backend`, `compute_capability`, `sm_count`, `vram_total_mb`, `host_ram_mb` | FusionRT runtime matching/placement & `estimate` (static physical capacity) |
+| Bandwidth & cache hierarchy | `measured_hbm_bw_gbps`, `measured_vram_copy_bw_gbps`, `measured_l2_bw_gbps`, `empirical_l1_kb`, `empirical_l2_bytes`, `reported_l2_bytes`, `heuristic_l2_bytes`, `l2_size_bytes`, `l2_size_heuristic`, `l2_size_empirical`, `l2_size_source` | FusionRT cost model & `kernprobe` roofline |
+| Compute ceilings | `measured_fp16_tc_tflops`, `measured_int8_tc_tflops`, `measured_fp32_tflops`, `measured_bf16_tc_tflops`, `measured_fp8_tc_tflops`, `measured_fp4_tc_tflops`, `measured_dp4a_tops` (omitted when unmeasured), `measured_dp4a_gemv_gbps` | FusionRT cost model, `estimate`, & `kernprobe` roofline |
+| Launch, host, PCIe & storage | `launch_floor_us`, `graph_replay_us`, `recommend_cuda_graph`, `cpu_ddr_bw_gbps`, `cpu_q4_gemv_gbps`, `pcie_h2d_gbps`, `pcie_d2h_gbps`, `pcie_latency_us`, `pcie_h2d_latency_us`, `pcie_d2h_latency_us`, `pcie_latency_source` (`cuda_event`, `vulkan_timestamp`, `host_fence`, or `mixed`), `storage` | FusionRT offload/graph heuristics & `estimate`; `pcie_latency_source` documents timer scope across backends |
+| Calibration & MMQ tuning | `calibrated`, `preferred_gemv_warps`, `preferred_gemv_rows_per_warp`, `preferred_mmq_tile_m`, `preferred_mmq_tile_n`, `preferred_vk_gemv_rows`, `vk_supports_int_dot`, `mmq_crossover_m`, `mmq_implementation`, `mmq_measurements` | FusionRT runtime kernel selection |
+| Display aliases | `empirical_l2_cliff_bytes`, `optimal_gemv_geometry` | `kernprobe` workbench display metadata only |
+
+For overlapping resource demands and serial dependencies, [compare a workload against strict and calibrated time bounds](docs/bounds.md) offline (`inferpeak/bounds.py` is the core utility).
+The [policy forecasts and allocation constraints](docs/objective.md) tools (`inferpeak/objective.py`, `inferpeak/split.py`) are experimental offline scenario utilities and are not wired into runtime policy.
 
 ## Ecosystem
 

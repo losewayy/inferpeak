@@ -50,6 +50,10 @@ struct ModelEstimate {
     uint64_t session_overhead_bytes = 0;
     uint64_t mandatory_resident_bytes = 0;
     uint64_t total_bytes = 0;
+    double vram_reserve_mb = 0.0;
+    double ram_reserve_mb = 0.0;
+    double usable_vram_mb = 0.0;
+    double usable_host_ram_mb = 0.0;
     bool fits_vram = false;
     std::string placement = "oom";
     double decode_tok_per_s = 0.0;
@@ -63,6 +67,7 @@ struct ModelEstimate {
 
 GgufMeta load_gguf_meta(const std::string& path);
 ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const DeviceProfile& profile,
-                             KvType kv_type = KvType::F16);
+                             KvType kv_type = KvType::F16,
+                             double vram_reserve_mb = 0.0, double ram_reserve_mb = 0.0);
 
 } // namespace inferpeak

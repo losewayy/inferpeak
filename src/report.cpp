@@ -105,7 +105,7 @@ void draw_ascii_roofline(const DeviceProfile& r, std::ostream& out) {
         << " | Peak FP32: " << fmt_num(r.measured_fp32_tflops, 2) << " TFLOP/s\n";
     out << "    Roofline Ridge AI: " << fmt_num(ridge_point(r.measured_fp16_tc_tflops, r.measured_hbm_bw_gbps), 1) << " FLOP/B (FP16)"
         << " / " << fmt_num(ridge_point(r.measured_fp32_tflops, r.measured_hbm_bw_gbps), 1) << " FLOP/B (FP32)\n";
-    out << "    4 KiB copy mean: " << fmt_num(r.pcie_latency_us, 2) << " us"
+    out << "    4 KiB H2D/D2H median avg: " << fmt_num(r.pcie_latency_us, 2) << " us"
         << " | H2D BW: " << fmt_num(r.pcie_h2d_gbps, 2) << " GB/s"
         << " | Launch Floor: " << fmt_num(r.launch_floor_us, 2) << " us";
     if (r.graph_replay_us > 0.0) {
@@ -349,11 +349,15 @@ static DeviceProfile reduce_device_profile(const RunReport& report, const Device
     const auto record_peak = [](double& peak, double value) {
         if (positive_finite(value)) peak = std::max(peak, value);
     };
+    const auto record_floor = [](double& floor, double value) {
+        if (positive_finite(value) && (floor == 0.0 || value < floor)) floor = value;
+    };
 
     struct Transfer {
         int64_t bulk_bytes = 0;
         double bandwidth = 0.0;
         double small_us = 0.0;
+        std::string timer_source;
     } h2d, d2h;
     std::map<uint64_t, double> l1, l2;
     std::map<int64_t, double> gemv_latency, gemm_latency;
@@ -381,7 +385,11 @@ static DeviceProfile reduce_device_profile(const RunReport& report, const Device
                 if (kind(cuda ? ".transfer.pinned_d2h." : ".transfer.d2h_stage.")) transfer = &d2h;
             }
             if (transfer) {
-                if (bytes == 4096) record_peak(transfer->small_us, us);
+                if (bytes == 4096 && positive_finite(us) && us > transfer->small_us) {
+                    transfer->small_us = us;
+                    const auto ts = e.metrics.extra_strings.find("timer_source");
+                    transfer->timer_source = ts != e.metrics.extra_strings.end() ? ts->second : "";
+                }
                 if (bytes > 4096 && bytes <= 64 * mib && bytes >= transfer->bulk_bytes && positive_finite(bw)) {
                     if (bytes > transfer->bulk_bytes) transfer->bandwidth = 0.0;
                     transfer->bulk_bytes = bytes;
@@ -397,7 +405,7 @@ static DeviceProfile reduce_device_profile(const RunReport& report, const Device
             }
         } else if (e.suite == "launch") {
             if (e.id.ends_with(".launch.single") || e.id.ends_with(".launch.single_submit") ||
-                e.id == "cpu0.launch.barrier_200x_amort") record_peak(profile.launch_floor_us, us);
+                e.id == "cpu0.launch.barrier_200x_amort") record_floor(profile.launch_floor_us, us);
             if (e.id.ends_with(".launch.async_1000")) record_peak(cuda_eager_us, us);
             if (e.id.ends_with(".launch.cuda_graph_1000") || e.id.ends_with(".launch.cmdbuf_500_barrier"))
                 record_peak(profile.graph_replay_us, us);
@@ -459,7 +467,16 @@ static DeviceProfile reduce_device_profile(const RunReport& report, const Device
     profile.pcie_d2h_gbps = d2h.bandwidth;
     profile.pcie_h2d_latency_us = h2d.small_us;
     profile.pcie_d2h_latency_us = d2h.small_us;
-    if (h2d.small_us && d2h.small_us) profile.pcie_latency_us = h2d.small_us / 2 + d2h.small_us / 2;
+    if (h2d.small_us && d2h.small_us) {
+        profile.pcie_latency_us = h2d.small_us / 2 + d2h.small_us / 2;
+        if (!h2d.timer_source.empty() && !d2h.timer_source.empty()) {
+            profile.pcie_latency_source = (h2d.timer_source == d2h.timer_source) ? h2d.timer_source : "mixed";
+        }
+    } else if (h2d.small_us) {
+        profile.pcie_latency_source = h2d.timer_source;
+    } else if (d2h.small_us) {
+        profile.pcie_latency_source = d2h.timer_source;
+    }
     profile.recommend_cuda_graph = device.backend == BackendKind::Cuda && profile.graph_replay_us > 0.0 &&
                                    cuda_eager_us > 1.5 * profile.graph_replay_us;
     const auto gemv_probe = device.backend == BackendKind::Cuda ? kCudaGemvLayoutProbe : "gemv_layout";
@@ -503,8 +520,12 @@ static DeviceProfile reduce_device_profile(const RunReport& report, const Device
         }
         return std::make_pair(uint64_t{0}, plateau_bw);
     };
-    profile.empirical_l1_kb = cache_cliff(l1, 0, 128 * 1024).first / 1024;
-    const auto [l2_bytes, l2_bw] = cache_cliff(l2, 256 * 1024, profile.reported_l2_bytes ? profile.reported_l2_bytes : cold_read / 2);
+    const uint64_t l2_bound = profile.reported_l2_bytes ? profile.reported_l2_bytes : cold_read / 2;
+    // Derive L1 search ceiling from reported unified L1/shared SRAM when known (e.g. 228 KiB on sm_90/100/120).
+    uint64_t l1_max_ws = device.shared_mem_per_sm_bytes ? device.shared_mem_per_sm_bytes : uint64_t{256 * 1024};
+    if (l2_bound > 0 && l1_max_ws >= l2_bound) l1_max_ws = l2_bound > 1 ? l2_bound - 1 : 0;
+    profile.empirical_l1_kb = cache_cliff(l1, 0, l1_max_ws).first / 1024;
+    const auto [l2_bytes, l2_bw] = cache_cliff(l2, 256 * 1024, l2_bound);
     profile.empirical_l2_bytes = l2_bytes;
     if (l2_bytes) profile.measured_l2_bw_gbps = l2_bw;
     remove_conflicting_mmq_measurements(profile.mmq_measurements);
@@ -568,7 +589,6 @@ std::string render_device_profile_v1_json(const DeviceProfile& p) {
         << "  \"l2_size_heuristic\": " << (!p.reported_l2_bytes && !p.empirical_l2_bytes && p.heuristic_l2_bytes ? "true" : "false") << ",\n"
         << "  \"l2_size_empirical\": " << (p.empirical_l2_bytes ? "true" : "false") << ",\n"
         << "  \"l2_size_source\": \"" << p.l2_size_source() << "\",\n"
-        << "  \"measured_dp4a_tops\": " << p.measured_dp4a_tops << ",\n"
         << "  \"measured_fp16_tc_tflops\": " << p.measured_fp16_tc_tflops << ",\n"
         << "  \"measured_int8_tc_tflops\": " << p.measured_int8_tc_tflops << ",\n"
         << "  \"measured_dp4a_gemv_gbps\": " << p.measured_dp4a_gemv_gbps << ",\n"
@@ -610,6 +630,7 @@ std::string render_device_profile_v1_json(const DeviceProfile& p) {
         out << ",\n  \"optimal_gemv_geometry\": {\"warps\": " << p.preferred_gemv_warps
             << ", \"rows_per_warp\": " << p.preferred_gemv_rows_per_warp << '}';
     }
+    if (p.measured_dp4a_tops > 0.0) out << ",\n  \"measured_dp4a_tops\": " << p.measured_dp4a_tops;
     if (p.measured_fp32_tflops > 0.0) out << ",\n  \"measured_fp32_tflops\": " << p.measured_fp32_tflops;
     if (p.measured_bf16_tc_tflops > 0.0) out << ",\n  \"measured_bf16_tc_tflops\": " << p.measured_bf16_tc_tflops;
     if (p.measured_fp8_tc_tflops > 0.0) out << ",\n  \"measured_fp8_tc_tflops\": " << p.measured_fp8_tc_tflops;
@@ -622,6 +643,7 @@ std::string render_device_profile_v1_json(const DeviceProfile& p) {
     if (p.pcie_latency_us > 0.0) out << ",\n  \"pcie_latency_us\": " << p.pcie_latency_us;
     if (p.pcie_h2d_latency_us > 0.0) out << ",\n  \"pcie_h2d_latency_us\": " << p.pcie_h2d_latency_us;
     if (p.pcie_d2h_latency_us > 0.0) out << ",\n  \"pcie_d2h_latency_us\": " << p.pcie_d2h_latency_us;
+    if (!p.pcie_latency_source.empty()) out << ",\n  \"pcie_latency_source\": \"" << json_escape(p.pcie_latency_source) << '"';
     if (p.storage.has_value()) out << ",\n  \"storage\": " << storage_json_object(*p.storage, "  ");
     out << "\n}\n";
     return out.str();
@@ -641,9 +663,20 @@ void print_model_estimate(const GgufMeta& model, const DeviceProfile& profile,
     if (e.ssm_cache_bytes) out << "SSM cache      " << fmt_num(e.ssm_cache_bytes / mib, 2) << " MiB\n";
     out << "Mandatory      " << fmt_num(e.mandatory_resident_bytes / mib, 2) << " MiB (includes "
         << fmt_num(e.session_overhead_bytes / mib, 2) << " MiB session overhead)\n";
-    out << "Residency      " << fmt_num(e.total_bytes / mib, 2) << " / " << fmt_num(profile.vram_total_mb, 2)
+    out << "Residency      " << fmt_num(e.total_bytes / mib, 2) << " / " << fmt_num(e.usable_vram_mb, 2)
         << " MiB " << (profile.backend == BackendKind::Cpu ? "RAM" : "VRAM")
-        << " (" << e.placement << ")\n";
+        << " (" << e.placement << ")";
+    if (e.vram_reserve_mb > 0.0) {
+        out << " [physical " << fmt_num(profile.vram_total_mb, 2) << " MiB - "
+            << fmt_num(e.vram_reserve_mb, 2) << " MiB reserve]";
+    } else {
+        out << " [static physical capacity; excludes OS/WDDM reserve]";
+    }
+    out << "\n";
+    if (profile.backend != BackendKind::Cpu && e.ram_reserve_mb > 0.0) {
+        out << "Host RAM       " << fmt_num(e.usable_host_ram_mb, 2) << " MiB usable [physical "
+            << fmt_num(profile.host_ram_mb, 2) << " MiB - " << fmt_num(e.ram_reserve_mb, 2) << " MiB reserve]\n";
+    }
     if (e.hybrid_decode_timing) {
         out << "Cold experts   CPU on the current token (uniform routing, serial estimate, no cache admissions)\n";
     }
@@ -686,6 +719,12 @@ std::string render_model_estimate_json(const GgufMeta& model, const DeviceProfil
         << "  \"mandatory_resident_bytes\": " << e.mandatory_resident_bytes << ",\n"
         << "  \"total_bytes\": " << e.total_bytes << ",\n"
         << "  \"vram_total_mb\": " << profile.vram_total_mb << ",\n"
+        << "  \"capacity_basis\": \"static_physical\",\n"
+        << "  \"capacity_note\": \"vram_total_mb and host_ram_mb are static physical capacities, not live OS/WDDM usable budgets after desktop/driver reserve\",\n"
+        << "  \"vram_reserve_mb\": " << e.vram_reserve_mb << ",\n"
+        << "  \"ram_reserve_mb\": " << e.ram_reserve_mb << ",\n"
+        << "  \"usable_vram_mb\": " << e.usable_vram_mb << ",\n"
+        << "  \"usable_host_ram_mb\": " << e.usable_host_ram_mb << ",\n"
         << "  \"fits_vram\": " << (e.fits_vram ? "true" : "false") << ",\n"
         << "  \"placement\": \"" << e.placement << "\",\n"
         << "  \"decode_tok_per_s\": " << e.decode_tok_per_s << ",\n"
@@ -850,7 +889,7 @@ std::string render_markdown_report(const RunReport& report) {
 
     if (!profiles.empty()) {
         oss << "\n## Roofline Diagnostics\n\n";
-        oss << "| Device | Peak BW (GB/s) | Peak FP16 (TF) | Peak FP32 (TF) | Ridge AI (FP16) | 4 KiB copy mean (us) | H2D BW (GB/s) | Launch Floor (us) |\n";
+        oss << "| Device | Peak BW (GB/s) | Peak FP16 (TF) | Peak FP32 (TF) | Ridge AI (FP16) | 4 KiB H2D/D2H median avg (us) | H2D BW (GB/s) | Launch Floor (us) |\n";
         oss << "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
         for (const auto& r : profiles) {
             oss << "| " << to_string(r.backend) << ":" << r.device_index << " " << markdown_cell(r.device_name)
@@ -963,7 +1002,9 @@ std::string render_bench_report_v1_json(const RunReport& report) {
             << "    \"measured_l2_bw_gbps\": " << profile.measured_l2_bw_gbps << ",\n"
             << "    \"measured_fp16_tc_tflops\": " << profile.measured_fp16_tc_tflops << ",\n"
             << "    \"measured_fp32_tflops\": " << profile.measured_fp32_tflops << ",\n"
-            << "    \"measured_dp4a_tops\": " << profile.measured_dp4a_tops << ",\n"
+            << "    \"measured_dp4a_tops\": ";
+        write_ceiling(profile.measured_dp4a_tops);
+        oss << ",\n"
             << "    \"measured_int8_tc_tflops\": " << profile.measured_int8_tc_tflops << "\n"
             << "  },\n";
     }
@@ -999,6 +1040,9 @@ std::string render_bench_report_v1_json(const RunReport& report) {
         oss << "        \"runtime_version\": \"" << json_escape(d.runtime_version) << "\",\n";
         oss << "        \"compute_capability\": \"" << json_escape(d.compute_capability) << "\",\n";
         oss << "        \"l2_cache_bytes\": " << d.l2_cache_bytes << ",\n";
+        if (d.shared_mem_per_sm_bytes > 0) {
+            oss << "        \"shared_mem_per_sm_bytes\": " << d.shared_mem_per_sm_bytes << ",\n";
+        }
         oss << "        \"l2_size_heuristic\": " << (d.l2_size_heuristic ? "true" : "false") << ",\n";
         oss << "        \"vram_total_mb\": "; write_json_num(oss, d.vram_total_mb, full_precision); oss << ",\n";
         oss << "        \"sm_count\": " << d.sm_count << ",\n";

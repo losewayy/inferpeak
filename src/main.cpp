@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -28,7 +29,8 @@ void print_help() {
     std::cout << "inferpeak v" << inferpeak::kVersion
               << " - Cross-backend CUDA + Vulkan + CPU LLM/DiT Roofline Diagnostic CLI\n\n"
               << "Usage: inferpeak [options]\n"
-              << "       inferpeak estimate --gguf <path> [--context 4096] [--kv-type f16|q8_0] [--profile <json>] [--json <out>]\n\n"
+              << "       inferpeak estimate --gguf <path> [--context 4096] [--kv-type f16|q8_0] [--profile <json>]\n"
+              << "                          [--vram-reserve-mb <MiB>] [--ram-reserve-mb <MiB>] [--json <out>]\n\n"
               << "Options:\n"
               << "  --backend <all|cuda|vulkan|cpu>   Select backend(s) (default: all)\n"
               << "  --cuda-only                       Select only the CUDA backend\n"
@@ -250,6 +252,17 @@ int run_estimate(int argc, char** argv) {
     std::string model_path, profile_path, json_path;
     uint64_t context = 4096;
     KvType kv_type = KvType::F16;
+    double vram_reserve_mb = 0.0;
+    double ram_reserve_mb = 0.0;
+    auto parse_reserve_mb = [](std::string_view value, const std::string& flag) {
+        double mb = 0.0;
+        const auto end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, mb);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(mb) || mb < 0.0) {
+            throw std::runtime_error(flag + " requires a finite number >= 0");
+        }
+        return mb;
+    };
     try {
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -272,6 +285,10 @@ int run_estimate(int argc, char** argv) {
                 if (parsed.ec != std::errc{} || parsed.ptr != end || !context) {
                     throw std::runtime_error(arg + " requires a positive integer");
                 }
+            } else if (arg == "--vram-reserve-mb") {
+                vram_reserve_mb = parse_reserve_mb(value, arg);
+            } else if (arg == "--ram-reserve-mb") {
+                ram_reserve_mb = parse_reserve_mb(value, arg);
             } else {
                 throw std::runtime_error("Unknown estimate argument " + arg);
             }
@@ -300,7 +317,7 @@ int run_estimate(int argc, char** argv) {
 #endif
             if (profile.measured_hbm_bw_gbps <= 0.0) profile = probe_cpu_profile(host);
         }
-        const auto estimate = estimate_model(model, context, profile, kv_type);
+        const auto estimate = estimate_model(model, context, profile, kv_type, vram_reserve_mb, ram_reserve_mb);
         print_model_estimate(model, profile, estimate, std::cout);
         if (!json_path.empty() && !write_text_file(json_path, render_model_estimate_json(model, profile, estimate))) {
             throw std::runtime_error("Failed to write estimate JSON to " + json_path);

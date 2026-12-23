@@ -186,6 +186,7 @@ struct DeviceInfo {
     std::string runtime_version;
     std::string compute_capability;
     uint64_t l2_cache_bytes = 0;
+    uint64_t shared_mem_per_sm_bytes = 0;
     bool l2_size_heuristic = false;
     double vram_total_mb = 0.0;
     int sm_count = 0;
@@ -304,6 +305,7 @@ struct DeviceProfile {
     double pcie_latency_us = 0.0;
     double pcie_h2d_latency_us = 0.0;
     double pcie_d2h_latency_us = 0.0;
+    std::string pcie_latency_source;
     std::optional<StorageProfile> storage;
 };
 

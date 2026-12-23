@@ -567,7 +567,9 @@ struct VkPipe {
 };
 
 template <typename RecordFn>
-double submit_and_time_us(VkContext& ctx, VkCommandBuffer cmd, VkFence fence, RecordFn&& record_fn, bool prefer_timestamp = true) {
+double submit_and_time_us(VkContext& ctx, VkCommandBuffer cmd, VkFence fence, RecordFn&& record_fn,
+                          bool prefer_timestamp = true, const char** timer_source = nullptr) {
+    if (timer_source) *timer_source = nullptr;
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) return -1.0;
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -622,10 +624,12 @@ double submit_and_time_us(VkContext& ctx, VkCommandBuffer cmd, VkFence fence, Re
             const uint64_t ticks = (ts[1] - ts[0]) & mask;
             if (ticks > 0) {
                 double gpu_us = static_cast<double>(ticks) * static_cast<double>(ctx.cap.timestamp_period_ns) * 1e-3;
+                if (timer_source) *timer_source = "vulkan_timestamp";
                 return gpu_us;
             }
         }
     }
+    if (timer_source) *timer_source = "host_fence";
     return host_us;
 }
 
@@ -937,9 +941,18 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                 }
                 auto measure_transfer = [&](const char* kind, const char* name, uint64_t traffic, auto&& record) {
                     std::vector<double> samples;
+                    const char* source = nullptr;
+                    bool mixed_source = false;
                     for (int it = -warmup; it < transfer_iters; ++it) {
-                        const double us = submit_and_time_us(ctx, cmd, fence, record);
-                        if (it >= 0) samples.push_back(us);
+                        const char* sample_source = nullptr;
+                        const double us = submit_and_time_us(ctx, cmd, fence, record, true, &sample_source);
+                        if (it >= 0) {
+                            samples.push_back(us);
+                            if (us > 0.0 && sample_source) {
+                                if (!source) source = sample_source;
+                                else if (std::strcmp(source, sample_source) != 0) mixed_source = true;
+                            }
+                        }
                     }
                     auto e = entry("transfer", std::string(kind) + "." + label, std::string(name) + " " + label, "bytes");
                     e.shape["bytes"] = static_cast<int64_t>(bytes);
@@ -947,6 +960,7 @@ void run_vulkan_benchmarks(const RunOptions& opts, const NvmlSession& nvml, RunR
                     add_nvml_sample(*e.timing);
                     if (has_valid_measurement(e)) {
                         e.metrics.achieved_bandwidth_gbps = traffic / (e.timing->median * 1000.0);
+                        if (source) e.metrics.extra_strings["timer_source"] = mixed_source ? "mixed" : source;
                     }
                     e.metrics.bottleneck = bytes < 256 * 1024 ? BottleneckKind::LaunchBound : BottleneckKind::BandwidthBound;
                     report.benchmarks.push_back(std::move(e));

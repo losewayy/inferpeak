@@ -1,5 +1,9 @@
 # From a workload bound to a scheduling decision
 
+> **Status:** Experimental offline scenario tools (`inferpeak.objective`,
+> `inferpeak.split`). They build on the core bound utility `inferpeak.bounds`
+> and are **not** wired into FusionRT runtime policy or engine defaults.
+
 These offline tools use the Python standard library. They do not change engine
 defaults. Choose an objective first: here it is client wall time to return a
 fixed number of tokens, **subject to** unchanged sampling, precision and task

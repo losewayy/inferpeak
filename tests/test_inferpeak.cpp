@@ -1403,6 +1403,191 @@ void test_storage_profile_roundtrip() {
     CHECK(render_bench_report_v1_json(report).find("\"storage\"") == std::string::npos);
 }
 
+void test_rc6_stabilization_and_schema() {
+    using namespace inferpeak;
+    // F1: L1 cliff search respects shared_mem_per_sm_bytes above 128 KiB and stays below L2.
+    {
+        RunReport report;
+        auto& device = report.devices.emplace_back();
+        device.backend = BackendKind::Cuda;
+        device.l2_cache_bytes = 32ULL * 1024 * 1024;
+        device.shared_mem_per_sm_bytes = 228ULL * 1024;
+        const auto add_l1 = [&](uint64_t kb, double bw) {
+            auto& e = report.benchmarks.emplace_back();
+            e.id = "cuda0.cache.l1." + std::to_string(kb) + "KB";
+            e.suite = "cache";
+            e.backend = BackendKind::Cuda;
+            e.shape["working_set_bytes"] = static_cast<int64_t>(kb * 1024);
+            e.timing = compute_timing_stats({1.0}, "us");
+            e.metrics.achieved_bandwidth_gbps = bw;
+        };
+        add_l1(64, 5000.0);
+        add_l1(128, 5200.0);
+        add_l1(192, 5400.0);
+        add_l1(256, 2000.0);
+        resolve_calibration(report);
+        CHECK(report.device_profiles.front().empirical_l1_kb == 192);
+
+        // Fallback >= 256 KiB when shared_mem_per_sm_bytes is unreported, clamped below L2.
+        device.shared_mem_per_sm_bytes = 0;
+        resolve_calibration(report);
+        CHECK(report.device_profiles.front().empirical_l1_kb == 192);
+
+        // Tiny L2 bound keeps L1 plateau search strictly below L2 (cannot jump to 192 KiB plateau).
+        report.benchmarks.clear();
+        device.l2_cache_bytes = 128ULL * 1024;
+        add_l1(64, 5000.0);
+        add_l1(128, 2000.0);
+        add_l1(192, 6000.0);
+        add_l1(256, 2000.0);
+        resolve_calibration(report);
+        CHECK(report.device_profiles.front().empirical_l1_kb == 64);
+    }
+
+    // F2: estimate_model static physical capacities and optional OS/WDDM reserve.
+    {
+        GgufMeta model;
+        model.architecture = "llama";
+        model.weight_bytes = 1024ULL * 1024 * 600;
+        model.tensors = {{"blk.0.ffn_up_exps.weight", {16, 16, 2}, "F16", 1024ULL * 1024 * 400},
+                         {"output.weight", {16, 16}, "F16", 1024ULL * 1024 * 200}};
+        model.parameters = {{"llama.block_count", {1}}, {"llama.embedding_length", {16}},
+                            {"llama.attention.head_count", {1}}, {"llama.attention.head_count_kv", {1}},
+                            {"llama.expert_count", {2}}, {"llama.expert_used_count", {1}}};
+        DeviceProfile profile;
+        profile.backend = BackendKind::Cuda;
+        profile.vram_total_mb = 1024.0;
+        profile.host_ram_mb = 512.0;
+        profile.measured_hbm_bw_gbps = 100.0;
+        const auto full = estimate_model(model, 16, profile);
+        CHECK(full.fits_vram && full.placement == "gpu_resident");
+        CHECK(full.vram_reserve_mb == 0.0 && full.usable_vram_mb == 1024.0);
+        const auto reserved = estimate_model(model, 16, profile, KvType::F16, 512.0, 256.0);
+        CHECK(!reserved.fits_vram && reserved.placement == "hybrid_offload");
+        CHECK(reserved.usable_vram_mb == 512.0 && reserved.usable_host_ram_mb == 256.0);
+        const auto too_little_ram = estimate_model(model, 16, profile, KvType::F16, 512.0, 460.0);
+        CHECK(!too_little_ram.fits_vram && too_little_ram.placement == "oom");
+        const auto json = render_model_estimate_json(model, profile, reserved);
+        CHECK(json.find("\"capacity_basis\": \"static_physical\"") != std::string::npos);
+        CHECK(json.find("\"vram_reserve_mb\": 512") != std::string::npos);
+        CHECK(json.find("\"ram_reserve_mb\": 256") != std::string::npos);
+        CHECK(json.find("\"usable_vram_mb\": 512") != std::string::npos);
+        CHECK(json.find("\"usable_host_ram_mb\": 256") != std::string::npos);
+        std::ostringstream term;
+        print_model_estimate(model, profile, full, term);
+        CHECK(term.str().find("static physical capacity") != std::string::npos);
+        std::ostringstream term_res;
+        print_model_estimate(model, profile, reserved, term_res);
+        CHECK(term_res.str().find("reserve") != std::string::npos);
+    }
+
+    // F3: pcie_latency_source propagation and round-trip (cuda_event, vulkan_timestamp, host_fence, mixed).
+    {
+        auto make_transfer_report = [](BackendKind backend, const char* prefix,
+                                       const char* h2d_id, const char* d2h_id,
+                                       const char* h2d_src, const char* d2h_src) {
+            RunReport r;
+            auto& d = r.devices.emplace_back();
+            d.backend = backend;
+            d.name = "Timer fixture";
+            auto add_tx = [&](const char* id, double us, const char* src) {
+                auto& e = r.benchmarks.emplace_back();
+                e.id = std::string(prefix) + id;
+                e.suite = "transfer";
+                e.backend = backend;
+                e.shape["bytes"] = 4096;
+                e.timing = compute_timing_stats({us}, "us");
+                if (src) e.metrics.extra_strings["timer_source"] = src;
+            };
+            add_tx(h2d_id, 4.0, h2d_src);
+            add_tx(d2h_id, 6.0, d2h_src);
+            resolve_calibration(r);
+            return r.device_profiles.front();
+        };
+        const auto cuda_p = make_transfer_report(
+            BackendKind::Cuda, "cuda0.", "transfer.pinned_h2d.4KB", "transfer.pinned_d2h.4KB",
+            "cuda_event", "cuda_event");
+        CHECK(cuda_p.pcie_latency_source == "cuda_event");
+        const auto vk_ts = make_transfer_report(
+            BackendKind::Vulkan, "vk0.", "transfer.h2d_stage.4KB", "transfer.d2h_stage.4KB",
+            "vulkan_timestamp", "vulkan_timestamp");
+        CHECK(vk_ts.pcie_latency_source == "vulkan_timestamp");
+        const auto vk_fence = make_transfer_report(
+            BackendKind::Vulkan, "vk0.", "transfer.h2d_stage.4KB", "transfer.d2h_stage.4KB",
+            "host_fence", "host_fence");
+        CHECK(vk_fence.pcie_latency_source == "host_fence");
+        const auto mixed = make_transfer_report(
+            BackendKind::Vulkan, "vk0.", "transfer.h2d_stage.4KB", "transfer.d2h_stage.4KB",
+            "vulkan_timestamp", "host_fence");
+        CHECK(mixed.pcie_latency_source == "mixed");
+        const auto unknown = make_transfer_report(
+            BackendKind::Cuda, "cuda0.", "transfer.pinned_h2d.4KB", "transfer.pinned_d2h.4KB",
+            "cuda_event", nullptr);
+        CHECK(unknown.pcie_latency_source.empty());
+
+        const TempFile file(".json");
+        const auto json = render_device_profile_v1_json(vk_fence);
+        CHECK(json.find("\"pcie_latency_source\": \"host_fence\"") != std::string::npos);
+        std::ofstream(file.path, std::ios::binary) << json;
+        DeviceProfile restored;
+        std::string err;
+        CHECK(load_device_profile_file(file.path.string(), restored, err));
+        CHECK(restored.pcie_latency_source == "host_fence");
+    }
+
+    // F4: Unmeasured measured_dp4a_tops is omitted in device_profile.v1, null accepted by loader.
+    {
+        DeviceProfile p;
+        p.generated_at = "2026-12-23T00:00:00Z";
+        p.device_name = "Zero DP4A fixture";
+        p.backend = BackendKind::Cuda;
+        p.measured_dp4a_tops = 0.0;
+        const auto omitted = render_device_profile_v1_json(p);
+        CHECK(omitted.find("measured_dp4a_tops") == std::string::npos);
+        const TempFile file(".json");
+        std::ofstream(file.path, std::ios::binary) << omitted;
+        DeviceProfile restored;
+        std::string err;
+        CHECK(load_device_profile_file(file.path.string(), restored, err));
+        CHECK(restored.measured_dp4a_tops == 0.0);
+
+        auto with_null = omitted;
+        const auto pos = with_null.find("\"measured_fp16_tc_tflops\"");
+        CHECK(pos != std::string::npos);
+        with_null.insert(pos, "\"measured_dp4a_tops\": null,\n  ");
+        std::ofstream(file.path, std::ios::binary) << with_null;
+        CHECK(load_device_profile_file(file.path.string(), restored, err));
+        CHECK(restored.measured_dp4a_tops == 0.0);
+    }
+
+    // F6: launch_floor_us uses minimum/floor reduction, and report label says H2D/D2H median avg.
+    {
+        RunReport report;
+        auto& d = report.devices.emplace_back();
+        d.backend = BackendKind::Cuda;
+        d.name = "Launch floor fixture";
+        auto add_launch = [&](const char* id, double us) {
+            auto& e = report.benchmarks.emplace_back();
+            e.id = id;
+            e.suite = "launch";
+            e.backend = BackendKind::Cuda;
+            e.timing = compute_timing_stats({us}, "us");
+        };
+        add_launch("cuda0.launch.single", 12.5);
+        add_launch("cuda0.launch.single", 4.25);
+        add_launch("cuda0.launch.single", 9.0);
+        resolve_calibration(report);
+        CHECK(report.device_profiles.front().launch_floor_us == 4.25);
+        std::ostringstream term;
+        print_terminal_report(report, term);
+        CHECK(term.str().find("4 KiB H2D/D2H median avg") != std::string::npos);
+        CHECK(render_markdown_report(report).find("4 KiB H2D/D2H median avg (us)") != std::string::npos);
+        // Legacy roofline object emits null for unmeasured measured_dp4a_tops.
+        const auto bench_json = render_bench_report_v1_json(report);
+        CHECK(bench_json.find("\"measured_dp4a_tops\": null") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -1434,6 +1619,7 @@ int main(int argc, char** argv) try {
     test_cpu_dot_dispatch();
     test_storage_probe_measurements();
     test_storage_profile_roundtrip();
+    test_rc6_stabilization_and_schema();
     std::cout << "inferpeak_tests: all unit tests passed\n";
     return 0;
 } catch (const std::exception& e) {

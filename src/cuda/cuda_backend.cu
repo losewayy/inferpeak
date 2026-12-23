@@ -792,6 +792,8 @@ void run_cuda_calibration(const DeviceInfo& device, int compute_major, cudaStrea
         for (auto& e : race) {
             if (has_valid_measurement(e)) {
                 e.metrics.achieved_bandwidth_gbps = bytes / (e.timing->median * 1000.0);
+                // M=1 layout race is memory-bound; leave achieved_tflops unset so
+                // measured_dp4a_tops reflects compute/crossover probes or is omitted.
                 e.notes = "L2 flush outside the timed region; effective packed input and output bandwidth";
             }
             report.benchmarks.push_back(std::move(e));
@@ -961,6 +963,7 @@ std::vector<DeviceInfo> discover_cuda_devices() {
         d.runtime_version = "CUDA " + std::to_string(rt_ver / 1000) + "." + std::to_string((rt_ver % 1000) / 10);
         d.compute_capability = "sm_" + std::to_string(p.major * 10 + p.minor);
         d.l2_cache_bytes = static_cast<uint64_t>(p.l2CacheSize);
+        d.shared_mem_per_sm_bytes = static_cast<uint64_t>(p.sharedMemPerMultiprocessor);
         d.vram_total_mb = static_cast<double>(p.totalGlobalMem) / (1024.0 * 1024.0);
         d.sm_count = p.multiProcessorCount;
         d.subgroup_size = p.warpSize;
@@ -1127,6 +1130,7 @@ static void run_cuda_transfers(const DeviceInfo& device, const RunOptions& optio
                     if (has_valid_measurement(e)) {
                         e.metrics.achieved_bandwidth_gbps = traffic / (e.timing->median * 1000.0);
                         e.metrics.bottleneck = bytes < 256 * kib ? BottleneckKind::LaunchBound : BottleneckKind::BandwidthBound;
+                        if (kind != Transfer::Bidirectional) e.metrics.extra_strings["timer_source"] = "cuda_event";
                     } else {
                         mark_probe_unavailable(e, false, "CUDA transfer execution or timing failed");
                     }

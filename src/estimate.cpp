@@ -68,9 +68,14 @@ ComputePath linear_compute_path(std::string_view type) {
 
 } // namespace
 
-ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const DeviceProfile& profile, KvType kv_type) {
+ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const DeviceProfile& profile, KvType kv_type,
+                             double vram_reserve_mb, double ram_reserve_mb) {
     if (!context || !model.weight_bytes || !positive_finite(profile.measured_hbm_bw_gbps)) {
         throw std::runtime_error("Estimate requires a positive context, model size and measured memory bandwidth");
+    }
+    if (!std::isfinite(vram_reserve_mb) || vram_reserve_mb < 0.0 ||
+        !std::isfinite(ram_reserve_mb) || ram_reserve_mb < 0.0) {
+        throw std::runtime_error("Memory reserve must be finite and >= 0 MiB");
     }
     const auto blocks = parameter(model, "block_count");
     const bool qwen_nextn = model.architecture == "qwen35" || model.architecture == "qwen35moe" ||
@@ -242,14 +247,23 @@ ModelEstimate estimate_model(const GgufMeta& model, uint64_t context, const Devi
         checked_add(result.kv_reserved_bytes, result.session_overhead_bytes));
     result.total_bytes = checked_add(result.mandatory_resident_bytes, routed_bytes);
     constexpr double mib = 1024.0 * 1024.0;
-    const double vram_bytes = profile.vram_total_mb * mib;
+    // profile.vram_total_mb and profile.host_ram_mb are static physical capacities,
+    // not live OS/WDDM usable budgets after desktop/driver reserve.
+    const double usable_vram_mb = std::max(0.0, profile.vram_total_mb - vram_reserve_mb);
+    const double usable_ram_mb = std::max(0.0, profile.host_ram_mb - ram_reserve_mb);
+    const double vram_bytes = usable_vram_mb * mib;
+    const double host_ram_bytes = usable_ram_mb * mib;
+    result.vram_reserve_mb = vram_reserve_mb;
+    result.ram_reserve_mb = ram_reserve_mb;
+    result.usable_vram_mb = usable_vram_mb;
+    result.usable_host_ram_mb = usable_ram_mb;
     result.fits_vram = result.total_bytes <= vram_bytes;
     const double bytes_per_second = profile.measured_hbm_bw_gbps * 1e9;
     if (result.fits_vram) {
         result.placement = "gpu_resident";
         result.decode_tok_per_s = bytes_per_second / checked_add(result.active_weight_bytes, cache_bytes);
     } else if (profile.backend != BackendKind::Cpu && result.mandatory_resident_bytes <= vram_bytes &&
-               result.total_bytes - vram_bytes <= profile.host_ram_mb * mib) {
+               result.total_bytes - vram_bytes <= host_ram_bytes) {
         result.placement = "hybrid_offload";
         // A uniform placement and routing scenario for CUDA's current-token CPU path.
         const double resident_share = std::clamp((vram_bytes - result.mandatory_resident_bytes) / routed_bytes, 0.0, 1.0);
