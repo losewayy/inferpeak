@@ -7,6 +7,25 @@ on:
     branches: [main, dev]
 
 jobs:
+  bilingual-docs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: project
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: losewayy/fusionrt
+          ref: 6928d0c1b7f12681b3650d4c6ecc866ac6c7c080
+          path: checks
+          sparse-checkout: scripts/check_docs.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: python3 checks/scripts/check_docs.py project
+
   cpu-build-and-test:
     strategy:
       matrix:
