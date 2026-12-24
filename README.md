@@ -4,26 +4,28 @@ Cross-backend Roofline and microarchitecture hardware profiler for CUDA, Vulkan,
 
 English | [简体中文](README.zh-CN.md)
 
-`inferpeak` measures real device memory bandwidth, L1/L2 cache transition cliffs, kernel launch floors, and compute ceilings—exporting UUID-bound calibration files (`device_profile.cuda.json`, `device_profile.vulkan.json`) that guide [fusionrt](https://github.com/losewayy/fusionrt) memory placement and [kernprobe](https://github.com/losewayy/kernprobe) roofline analysis.
+`inferpeak` measures real device memory bandwidth, L1/L2 cache transition cliffs, kernel launch floors, and compute ceilings. It exports UUID-bound calibration files (`device_profile.cuda.json`, `device_profile.vulkan.json`) that guide [fusionrt](https://github.com/losewayy/fusionrt) memory placement and [kernprobe](https://github.com/losewayy/kernprobe) roofline analysis.
 
 ```mermaid
 flowchart LR
-    P["inferpeak --calibrate --profile-dir ./out"] --> C["device_profile.cuda.json<br/>device_profile.vulkan.json"]
-    P --> R["inferpeak.json + HTML Roofline Report"]
-    C --> E["inferpeak estimate --gguf model.gguf"]
+    P["inferpeak --backend cuda --device 0 --calibrate"] --> C["--profile-dir ./build<br/>device_profile.cuda.json"]
+    P --> R["--json build/inferpeak.json<br/>--html build/inferpeak.html"]
+    C --> E["inferpeak estimate --gguf model.gguf --profile ..."]
     C --> F["fusionrt cost_model / kernprobe"]
 ```
 
 ## Quick Start
 
+Run these commands from the repository root. CUDA calibration requires the CUDA Toolkit and a supported GPU. `--profile-dir` writes a profile for one device on one backend to an existing directory. Run CUDA and Vulkan separately to keep both profiles. The examples use a single-config build. With a Visual Studio multi-config build, use `.\build\Release\inferpeak.exe`.
+
 ```bash
 # Build (CMake 3.24+, C++20; CUDA and Vulkan optional)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 
 # Calibrate CUDA and save to device_profile.cuda.json
-./build/inferpeak --backend cuda --device 0 --calibrate --profile-dir ./build --json inferpeak.json
+./build/inferpeak --backend cuda --device 0 --calibrate --profile-dir ./build --json build/inferpeak.json --html build/inferpeak.html
 
 # Estimate single-session VRAM and latency on a GGUF file (optional reserve for OS/WDDM budget)
 ./build/inferpeak estimate --gguf /path/to/model.gguf --profile ./build/device_profile.cuda.json --vram-reserve-mb 0
@@ -33,19 +35,19 @@ Pass the same file to FusionRT with `--profile ./build/device_profile.cuda.json`
 
 ### Pinning Vulkan to a discrete GPU on Windows
 
-If an integrated GPU is also present, filter Vulkan ICDs with `VK_DRIVER_FILES` before listing devices or calibrating `device_profile.vulkan.json` so `--profile-dir` keeps both profiles cleanly separated:
+If an integrated GPU is also present, filter Vulkan ICDs with `VK_DRIVER_FILES` before listing devices or calibrating `device_profile.vulkan.json` so `--profile-dir` keeps both profiles separate. Substitute the installed ICD directory and use the index shown by `--list-devices`:
 
 ```powershell
-$env:VK_DRIVER_FILES = 'C:\Windows\System32\DriverStore\FileRepository\<nvidia_icd_dir>\nv-vk64.json'
+$env:VK_DRIVER_FILES = "$env:SystemRoot\System32\DriverStore\FileRepository\<nvidia_icd_dir>\nv-vk64.json"
 .\build\inferpeak.exe --backend vulkan --list-devices
-.\build\inferpeak.exe --backend vulkan --vulkan-device 0 --calibrate --profile-dir .\build --json bench_report.json
+.\build\inferpeak.exe --backend vulkan --vulkan-device 0 --calibrate --profile-dir .\build --json .\build\bench_report.json
 ```
 
 ## Reference Profile (RTX 5070 Ti Laptop GPU)
 
 ![Dual-backend calibration ceilings on RTX 5070 Ti Laptop GPU](docs/profile_rtx5070ti.svg)
 
-Also supports DiT denoising-step roofline profiling ([docs/dit-roofline.md](docs/dit-roofline.md)). Unsupported metrics emit `null` rather than guesses, and Vulkan uses submit-to-fence timing when hardware queue timestamps are absent.
+See [Profile a DiT denoising step](docs/dit-roofline.md) to compare a model step with measured ceilings. Missing measurements may appear as `null` in reports or be omitted from optional profile fields. Vulkan times submissions until the fence signals when hardware queue timestamps are unavailable.
 
 `vram_total_mb` and `host_ram_mb` in `device_profile.v1` and `estimate` represent **static physical capacities**, not live OS or Windows WDDM usable budgets after desktop/driver reserve. Pass `--vram-reserve-mb <MiB>` / `--ram-reserve-mb <MiB>` to `inferpeak estimate` (default `0`) when modeling reserved headroom.
 
@@ -61,6 +63,7 @@ Also supports DiT denoising-step roofline profiling ([docs/dit-roofline.md](docs
 | Display aliases | `empirical_l2_cliff_bytes`, `optimal_gemv_geometry` | `kernprobe` workbench display metadata only |
 
 For overlapping resource demands and serial dependencies, [compare a workload against strict and calibrated time bounds](docs/bounds.md) offline (`inferpeak/bounds.py` is the core utility).
+
 The [policy forecasts and allocation constraints](docs/objective.md) tools (`inferpeak/objective.py`, `inferpeak/split.py`) are experimental offline scenario utilities and are not wired into runtime policy.
 
 ## Ecosystem

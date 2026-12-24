@@ -1,8 +1,10 @@
 # Diffusion step roofline
 
+English | [简体中文](dit-roofline.zh-CN.md)
+
 Use the native CUDA profiler to measure the hardware, then run the step analyzer in the Python environment that already runs the model. No C++ extension or model-specific configuration is required. The Python entry point needs PyTorch with CUDA activity profiling (Kineto/CUPTI) and CUDA UUID support; the tested version is PyTorch 2.11. The UUID must match even if the CUDA ordinal differs between environments.
 
-From the inferpeak checkout, for example in PowerShell:
+Run the following from the inferpeak checkout in PowerShell. The example uses a single-config build and CUDA device 0. With a Visual Studio multi-config build, use `.\build\Release\inferpeak.exe`.
 
 ```powershell
 .\build\inferpeak.exe --backend cuda --device 0 --calibrate --export-profile build/device_profile.cuda.json
@@ -16,6 +18,7 @@ Calibration measures GPU DRAM read bandwidth (`measured_hbm_bw_gbps`, including 
 Given a warmed PyTorch model and one step's inputs:
 
 ```python
+import torch
 from inferpeak.dit import format_table, measure_step
 
 with torch.inference_mode():
@@ -34,19 +37,19 @@ The callable is executed once and its output is returned unchanged. It can also 
 python -m inferpeak.dit run --factory my_workload:make_step --profile build/device_profile.cuda.json --json build/step.json
 ```
 
-For a ComfyUI node or runner, put this checkout on `PYTHONPATH` and pass the returned `MODEL` to the sampler:
+For a ComfyUI node or runner, put this checkout on `PYTHONPATH`. Adjust the profile and output paths relative to the runner’s working directory or use absolute paths. Pass the returned `MODEL` to the sampler:
 
 ```python
 from inferpeak.dit import with_comfyui_roofline
 
 profiled_model = with_comfyui_roofline(
-    model, "C:/path/to/device_profile.cuda.json",
-    evaluation=1, json_path="C:/path/to/step.json",
+    model, "build/device_profile.cuda.json",
+    evaluation=1, json_path="build/step.json",
 )
 # Return (profiled_model,) from a node with a MODEL output.
 ```
 
-The adapter clones the patcher and captures exactly one zero-based `PREDICT_NOISE` invocation (including its conditioning batches/CFG). An evaluation is not necessarily a whole solver step: some solvers call the denoiser more than once per step. The wrapper is one-shot for the returned clone and does not replay the sample. It does not include model loading, offloads launched before the chosen evaluation, or VAE decode.
+Here `evaluation=1` selects the second invocation. The adapter clones the patcher and captures exactly one zero-based `PREDICT_NOISE` invocation (including its conditioning batches/CFG). An evaluation is not necessarily a whole solver step: some solvers call the denoiser more than once per step. The wrapper is one-shot for the returned clone and does not replay the sample. It does not include model loading, offloads launched before the chosen evaluation, or VAE decode.
 
 CUDA activity is included when the trace links it to a launch or operator inside the measured invocation. Work on side streams can finish after the invocation returns. The report gives an event count and interval union for activity on the selected device that could not be linked to the invocation. Opaque FusionRT scopes labeled `fusionrt::linear`, `fusionrt::attention`, and `fusionrt::attention_int8_qk_fp8_pv` contribute category time without an assumed FLOP or byte count. The mixed attention scope includes its input packing and reductions.
 
