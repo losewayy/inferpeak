@@ -5,7 +5,7 @@ Use the native CUDA profiler to measure the hardware, then run the step analyzer
 From the inferpeak checkout, for example in PowerShell:
 
 ```powershell
-.\build\inferpeak.exe --backend cuda --device 0 --calibrate --export-profile build/device_profile.json
+.\build\inferpeak.exe --backend cuda --device 0 --calibrate --export-profile build/device_profile.cuda.json
 python -m inferpeak.dit run --help
 ```
 
@@ -21,7 +21,7 @@ from inferpeak.dit import format_table, measure_step
 with torch.inference_mode():
     result, report = measure_step(
         lambda: model(latents, timestep, **conditioning),
-        "build/device_profile.json",
+        "build/device_profile.cuda.json",
         device=latents.device,
         trace_path="build/step-trace.json",  # optional Chrome trace
     )
@@ -31,7 +31,7 @@ print(format_table(report))
 The callable is executed once and its output is returned unchanged. It can also enclose a complete solver step if that is the desired scope. For a standalone CLI, expose a factory that loads the model and inputs and returns the zero-argument step callable. Put the factory module on `PYTHONPATH` and run:
 
 ```powershell
-python -m inferpeak.dit run --factory my_workload:make_step --profile build/device_profile.json --json build/step.json
+python -m inferpeak.dit run --factory my_workload:make_step --profile build/device_profile.cuda.json --json build/step.json
 ```
 
 For a ComfyUI node or runner, put this checkout on `PYTHONPATH` and pass the returned `MODEL` to the sampler:
@@ -40,7 +40,7 @@ For a ComfyUI node or runner, put this checkout on `PYTHONPATH` and pass the ret
 from inferpeak.dit import with_comfyui_roofline
 
 profiled_model = with_comfyui_roofline(
-    model, "C:/path/to/device_profile.json",
+    model, "C:/path/to/device_profile.cuda.json",
     evaluation=1, json_path="C:/path/to/step.json",
 )
 # Return (profiled_model,) from a node with a MODEL output.
@@ -64,8 +64,8 @@ CUDA activity is included when the trace links it to a launch or operator inside
 
 ```powershell
 $py = 'python'
-& $py -m inferpeak.dit attention --profile build/device_profile.json --heads 56 --head-dim 128 --length 22000 --dtype bf16 --warmup 3 --samples 5 --json build/dit-h3.json
-& $py -m inferpeak.dit attention --profile build/device_profile.json --heads 32 --head-dim 64 --length 8000 --dtype fp16 --warmup 3 --samples 5 --json build/dit-sol-vae.json
+& $py -m inferpeak.dit attention --profile build/device_profile.cuda.json --heads 56 --head-dim 128 --length 22000 --dtype bf16 --warmup 3 --samples 5 --json build/dit-h3.json
+& $py -m inferpeak.dit attention --profile build/device_profile.cuda.json --heads 32 --head-dim 64 --length 8000 --dtype fp16 --warmup 3 --samples 5 --json build/dit-sol-vae.json
 ```
 
 ### RTX 5070 Ti Laptop validation
